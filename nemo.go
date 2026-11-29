@@ -1358,20 +1358,233 @@ type sseResult struct {
 	usage        Usage
 }
 
+// reasoningDetailsAccumulator collects the reasoning_details extension that
+// OpenRouter (and gateways mirroring it) streams alongside the legacy
+// reasoning string. Entries are keyed by index (then id, then the latest
+// block of the same type) and their text-like fields are concatenated across
+// chunks; identity fields (type, format, id, index, signature) keep their
+// latest value. Entries that share a stream slot but differ in type or id are
+// kept as separate blocks (parallel signatures), and keyless encrypted
+// payloads are never merged. Encrypted blocks are preserved verbatim:
+// OpenRouter requires the whole sequence, signatures included, to be replayed
+// unmodified on later tool-loop requests.
+type reasoningDetailsAccumulator struct {
+	items []map[string]any
+	byKey map[string]int
+}
+
+// add merges one streamed reasoning_details array (one delta chunk's worth)
+// and reports whether it actually carried a detail object. The return value
+// lets the caller count the key as handled only when something was consumed:
+// a null or empty array must not hide an unknown sibling key.
+func (a *reasoningDetailsAccumulator) add(raw any) bool {
+	entries, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	added := false
+	for _, e := range entries {
+		entry, ok := e.(map[string]any)
+		if !ok || len(entry) == 0 {
+			continue
+		}
+		a.addOne(entry)
+		added = true
+	}
+	return added
+}
+
+func (a *reasoningDetailsAccumulator) addOne(entry map[string]any) {
+	key := reasoningDetailKey(entry)
+	if key != "" {
+		if pos, ok := a.byKey[key]; ok {
+			if !reasoningDetailConflict(a.items[pos], entry) {
+				mergeReasoningDetail(a.items[pos], entry)
+				return
+			}
+			// The slot's primary block is a different block. A sibling in
+			// the same slot may still be the one this delta continues (its
+			// id/type may have been omitted on this chunk); reuse it when
+			// compatible, otherwise give the newcomer its own slot.
+			for _, item := range a.items {
+				if reasoningDetailKey(item) == key && !reasoningDetailConflict(item, entry) {
+					mergeReasoningDetail(item, entry)
+					return
+				}
+			}
+			// Same stream slot, different block: parallel encrypted
+			// signatures can share an index, and a summary/text can share
+			// one with an encrypted block. Give the newcomer its own slot
+			// instead of folding two payloads together.
+			key += "\x00" + reasoningDetailDiscriminator(entry)
+		}
+		if pos, ok := a.byKey[key]; ok {
+			mergeReasoningDetail(a.items[pos], entry)
+			return
+		}
+		if a.byKey == nil {
+			a.byKey = map[string]int{}
+		}
+		a.items = append(a.items, cloneReasoningDetail(entry))
+		a.byKey[key] = len(a.items) - 1
+		return
+	}
+	// A delta without an index/id continues the latest block when it has
+	// the same type. Encrypted payloads are opaque, so two keyless ones are
+	// kept apart: concatenating independent signatures would corrupt both.
+	// An encrypted block is also never continued by a type-less entry.
+	entryType, _ := entry["type"].(string)
+	if entryType != "reasoning.encrypted" {
+		if n := len(a.items); n > 0 {
+			last := a.items[n-1]
+			lastType, _ := last["type"].(string)
+			if lastType != "reasoning.encrypted" &&
+				(entryType == "" || lastType == "" || entryType == lastType) {
+				mergeReasoningDetail(last, entry)
+				return
+			}
+		}
+	}
+	a.items = append(a.items, cloneReasoningDetail(entry))
+}
+
+// any returns the accumulated blocks as []any (nil when none arrived), the
+// shape that survives a round trip through map[string]any.
+func (a *reasoningDetailsAccumulator) any() []any {
+	if len(a.items) == 0 {
+		return nil
+	}
+	out := make([]any, len(a.items))
+	for i, item := range a.items {
+		out[i] = item
+	}
+	return out
+}
+
+// reasoningDetailKey identifies the stream slot an entry continues. Index is
+// the stable streaming position (OpenRouter details are indexed sequentially);
+// id is the fallback when the index is absent. An empty key means "attach to
+// the latest block of the same type". Entries that share a slot but are
+// distinct blocks are separated by reasoningDetailConflict, not by the key.
+func reasoningDetailKey(entry map[string]any) string {
+	if idx, ok := entry["index"]; ok {
+		switch v := idx.(type) {
+		case float64:
+			return fmt.Sprintf("index:%d", int(v))
+		case string:
+			if v != "" {
+				return "index:" + v
+			}
+		}
+	}
+	if id, ok := entry["id"].(string); ok && id != "" {
+		return "id:" + id
+	}
+	return ""
+}
+
+// reasoningDetailConflict reports whether src is a different block than dst
+// even though both mapped to the same stream slot. Different types never
+// merge (summary vs encrypted vs text); an encrypted payload never merges
+// with a non-encrypted one, even when a type was omitted; and two non-empty
+// ids that differ identify independent blocks (parallel signatures).
+func reasoningDetailConflict(dst, src map[string]any) bool {
+	dstType, _ := dst["type"].(string)
+	srcType, _ := src["type"].(string)
+	if dstType != "" && srcType != "" && dstType != srcType {
+		return true
+	}
+	if (dstType == "reasoning.encrypted") != (srcType == "reasoning.encrypted") {
+		return true
+	}
+	dstID, _ := dst["id"].(string)
+	srcID, _ := src["id"].(string)
+	return dstID != "" && srcID != "" && dstID != srcID
+}
+
+// reasoningDetailDiscriminator builds the suffix that gives a conflicting
+// entry its own slot, keyed by the attributes that distinguish it.
+func reasoningDetailDiscriminator(entry map[string]any) string {
+	typ, _ := entry["type"].(string)
+	id, _ := entry["id"].(string)
+	return "type:" + typ + "\x00id:" + id
+}
+
+func cloneReasoningDetail(entry map[string]any) map[string]any {
+	clone := make(map[string]any, len(entry))
+	for k, v := range entry {
+		clone[k] = v
+	}
+	return clone
+}
+
+// mergeReasoningDetail folds one streamed delta into a detail block: text,
+// summary, and encrypted data are incremental and concatenate; everything
+// else keeps its latest non-nil value.
+func mergeReasoningDetail(dst, src map[string]any) {
+	for k, v := range src {
+		if v == nil {
+			continue
+		}
+		switch k {
+		case "text", "summary", "data":
+			if s, ok := v.(string); ok {
+				if prev, ok := dst[k].(string); ok {
+					dst[k] = prev + s
+					continue
+				}
+			}
+		}
+		dst[k] = v
+	}
+}
+
+// reasoningDetailsText returns the displayable text carried by one streamed
+// reasoning_details chunk: a reasoning.text entry's text, falling back to a
+// reasoning.summary entry's summary. Encrypted data has no text to show.
+func reasoningDetailsText(raw any) string {
+	entries, ok := raw.([]any)
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	for _, e := range entries {
+		entry, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, ok := entry["text"].(string); ok && t != "" {
+			b.WriteString(t)
+			continue
+		}
+		if s, ok := entry["summary"].(string); ok && s != "" {
+			b.WriteString(s)
+		}
+	}
+	return b.String()
+}
+
 // readSSEStream reads an OpenAI-style SSE response, calling onReasoning and
 // onContent for streamed deltas and assembling tool_call fragments across
-// chunks. A clean EOF or [DONE] ends the stream normally; anything else (a
-// dropped connection, a timeout) is returned as an error so callers can see
-// what went wrong instead of silently succeeding with a partial reply. Chunks
-// that carry neither tokens nor tool calls are tolerated (providers emit a
-// final empty-choices usage chunk before [DONE]).
+// chunks. reasoning_details blocks are accumulated too (and displayed when the
+// provider does not also send the legacy reasoning string) so a tool-call turn
+// can replay them upstream. A clean EOF or [DONE] ends the stream normally;
+// anything else (a dropped connection, a timeout) is returned as an error so
+// callers can see what went wrong instead of silently succeeding with a
+// partial reply. Chunks that carry neither tokens nor tool calls are tolerated
+// (providers emit a final empty-choices usage chunk before [DONE]).
 func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (sseResult, error) {
 	assistant := map[string]any{"role": "assistant"}
 	var content []string
 	// []any (of map[string]any entries) so the value survives a round trip
 	// through map[string]any and can be asserted back as []any by callers.
 	var toolCalls []any
+	var reasoningDetails reasoningDetailsAccumulator
 	streamed := false
+	// sawLegacyReasoning suppresses the reasoning_details text fallback once
+	// the provider has used the legacy reasoning field: a trailing detail
+	// chunk carrying the same text (or a summary) must not be shown twice.
+	sawLegacyReasoning := false
 	finishReason := ""
 	var streamUsage Usage
 
@@ -1478,17 +1691,36 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 		delta, hasDelta := first["delta"].(map[string]any)
 		msgObj, hasMsg := first["message"].(map[string]any)
 		handled := false
+		reasoningShown := false
 
 		if hasDelta {
 			reasoning := ""
-			if r, ok := delta["reasoning"].(string); ok {
+			if r, ok := delta["reasoning"].(string); ok && r != "" {
 				reasoning = r
-			} else if r, ok := delta["reasoning_content"].(string); ok {
+			} else if r, ok := delta["reasoning_content"].(string); ok && r != "" {
 				reasoning = r
+			}
+			if reasoning != "" {
+				sawLegacyReasoning = true
+			}
+			// reasoning_details is OpenRouter's structured form (text,
+			// summary, encrypted signature). Accumulate it for replay and,
+			// for providers that never send the legacy string, display its
+			// text. Count the key as handled only when an entry was actually
+			// consumed, so a null/empty array cannot hide an unknown
+			// sibling key.
+			if r, ok := delta["reasoning_details"]; ok {
+				if reasoningDetails.add(r) {
+					handled = true
+				}
+				if reasoning == "" && !sawLegacyReasoning {
+					reasoning = reasoningDetailsText(r)
+				}
 			}
 			if reasoning != "" {
 				handled = true
 				streamed = true
+				reasoningShown = true
 				if onReasoning != nil {
 					onReasoning(reasoning)
 				}
@@ -1512,7 +1744,7 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 				var unknown []string
 				for k := range delta {
 					switch k {
-					case "role", "content", "reasoning", "reasoning_content", "tool_calls":
+					case "role", "content", "reasoning", "reasoning_content", "reasoning_details", "tool_calls":
 					default:
 						unknown = append(unknown, k)
 					}
@@ -1527,6 +1759,20 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 		if hasMsg {
 			// Some providers stream the full message object; accept its
 			// content too so answers are never silently dropped.
+			if r, ok := msgObj["reasoning_details"]; ok {
+				if reasoningDetails.add(r) {
+					handled = true
+				}
+				if !reasoningShown && !sawLegacyReasoning {
+					if t := reasoningDetailsText(r); t != "" {
+						reasoningShown = true
+						streamed = true
+						if onReasoning != nil {
+							onReasoning(t)
+						}
+					}
+				}
+			}
 			if c, ok := msgObj["content"].(string); ok && c != "" {
 				handled = true
 				streamed = true
@@ -1550,6 +1796,12 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 	}
 	if len(toolCalls) > 0 {
 		assistant["tool_calls"] = toolCalls
+		// Replay reasoning only on tool-call turns: that is where the model
+		// pauses and resumes (and where signed/encrypted blocks are
+		// required). Plain answers need not pay the extra input tokens.
+		if details := reasoningDetails.any(); details != nil {
+			assistant["reasoning_details"] = details
+		}
 	}
 	return sseResult{assistant: assistant, streamed: streamed, finishReason: finishReason, usage: streamUsage}, nil
 }

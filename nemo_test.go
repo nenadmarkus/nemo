@@ -706,6 +706,319 @@ func TestReadSSEStreamToolCallType(t *testing.T) {
 	}
 }
 
+func TestReadSSEStreamReasoningDetails(t *testing.T) {
+	// OpenRouter streams reasoning_details (structured text, summaries, and
+	// encrypted signature blocks) alongside the legacy reasoning string.
+	// nemo must merge the incremental entries, display the text when no
+	// legacy string arrives, keep the encrypted block intact for replay, and
+	// stop calling the known key "unhandled".
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"format":"google-gemini-v1","text":"Let me "}]}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"think."}]}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"signature":"sig-1"}]}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":1,"format":"google-gemini-v1","data":"c2ln"}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var reasoning strings.Builder
+	var systems []string
+	res, err := readSSEStream(strings.NewReader(stream),
+		func(s string) { reasoning.WriteString(s) },
+		nil,
+		func(s string) { systems = append(systems, s) },
+	)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if got := reasoning.String(); got != "Let me think." {
+		t.Errorf("displayed reasoning = %q, want %q", got, "Let me think.")
+	}
+	for _, s := range systems {
+		if strings.HasPrefix(s, "unhandled delta keys:") {
+			t.Errorf("reasoning_details reported as unhandled: %q", s)
+		}
+	}
+
+	details, ok := res.assistant["reasoning_details"].([]any)
+	if !ok || len(details) != 2 {
+		t.Fatalf("reasoning_details = %#v, want 2 entries", res.assistant["reasoning_details"])
+	}
+	text, _ := details[0].(map[string]any)
+	if text["text"] != "Let me think." {
+		t.Errorf("text entry = %#v, want concatenated text", text)
+	}
+	if text["signature"] != "sig-1" {
+		t.Errorf("text entry signature = %#v, want sig-1", text["signature"])
+	}
+	if text["format"] != "google-gemini-v1" {
+		t.Errorf("text entry format = %#v, want google-gemini-v1", text["format"])
+	}
+	enc, _ := details[1].(map[string]any)
+	if enc["type"] != "reasoning.encrypted" || enc["data"] != "c2ln" {
+		t.Errorf("encrypted entry = %#v, want type and data preserved", enc)
+	}
+	if _, err := json.Marshal(res.assistant); err != nil {
+		t.Errorf("marshal assistant with reasoning_details: %v", err)
+	}
+	if calls, _ := res.assistant["tool_calls"].([]any); len(calls) != 1 {
+		t.Errorf("tool_calls = %#v, want 1", res.assistant["tool_calls"])
+	}
+}
+
+func TestReadSSEStreamReasoningDetailsNotKeptWithoutToolCalls(t *testing.T) {
+	// Replay is for tool-call turns: a plain answer carries no reasoning
+	// back upstream (the details would only add input tokens).
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","index":0,"summary":"checked"}]}}]}`,
+		`data: {"choices":[{"delta":{"content":"answer"}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var reasoning strings.Builder
+	res, err := readSSEStream(strings.NewReader(stream),
+		func(s string) { reasoning.WriteString(s) }, nil, nil)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if got := reasoning.String(); got != "checked" {
+		t.Errorf("displayed summary = %q, want checked", got)
+	}
+	if _, ok := res.assistant["reasoning_details"]; ok {
+		t.Errorf("reasoning_details kept on a non-tool turn: %#v", res.assistant["reasoning_details"])
+	}
+	if res.assistant["content"] != "answer" {
+		t.Errorf("content = %#v, want answer", res.assistant["content"])
+	}
+}
+
+func TestReadSSEStreamPrefersLegacyReasoning(t *testing.T) {
+	// Some providers send both forms in one chunk. The legacy string is
+	// displayed once; the structured copy is still accumulated for replay.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning":"legacy","reasoning_details":[{"type":"reasoning.text","index":0,"text":"details"}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var reasoning strings.Builder
+	res, err := readSSEStream(strings.NewReader(stream),
+		func(s string) { reasoning.WriteString(s) }, nil, nil)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if got := reasoning.String(); got != "legacy" {
+		t.Errorf("displayed reasoning = %q, want legacy (details must not duplicate it)", got)
+	}
+	details, _ := res.assistant["reasoning_details"].([]any)
+	if len(details) != 1 {
+		t.Fatalf("reasoning_details = %#v, want 1 entry", res.assistant["reasoning_details"])
+	}
+	entry, _ := details[0].(map[string]any)
+	if entry["text"] != "details" {
+		t.Errorf("accumulated text = %#v, want details", entry["text"])
+	}
+}
+
+func TestReadSSEStreamReasoningDetailsMessageShape(t *testing.T) {
+	// Some gateways stream a full message object instead of deltas; the
+	// structured reasoning must be picked up there too.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"message":{"role":"assistant","reasoning_details":[{"type":"reasoning.text","index":0,"text":"m"}],"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var reasoning strings.Builder
+	res, err := readSSEStream(strings.NewReader(stream),
+		func(s string) { reasoning.WriteString(s) }, nil, nil)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if got := reasoning.String(); got != "m" {
+		t.Errorf("displayed reasoning = %q, want m", got)
+	}
+	details, _ := res.assistant["reasoning_details"].([]any)
+	if len(details) != 1 {
+		t.Fatalf("reasoning_details = %#v, want 1 entry", res.assistant["reasoning_details"])
+	}
+}
+
+func TestReadSSEStreamReasoningDetailsSameIndexDifferentType(t *testing.T) {
+	// OpenRouter can emit a summary/text block and an encrypted block at
+	// the same index (sometimes with the same id). They must stay separate
+	// objects, not be folded into a type/data hybrid.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","index":0,"id":"r1","summary":"short"}]}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"id":"r1","data":"c2ln"}]}}]}`,
+		// A continuation chunk that omits the id still belongs to the
+		// encrypted block, not to a third slot.
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"data":"-more"}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var reasoning strings.Builder
+	res, err := readSSEStream(strings.NewReader(stream),
+		func(s string) { reasoning.WriteString(s) }, nil, nil)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if got := reasoning.String(); got != "short" {
+		t.Errorf("displayed reasoning = %q, want short", got)
+	}
+	details, _ := res.assistant["reasoning_details"].([]any)
+	if len(details) != 2 {
+		t.Fatalf("reasoning_details = %#v, want 2 entries", res.assistant["reasoning_details"])
+	}
+	summary, _ := details[0].(map[string]any)
+	if summary["type"] != "reasoning.summary" || summary["summary"] != "short" {
+		t.Errorf("summary entry = %#v, want its own type and summary", summary)
+	}
+	if _, has := summary["data"]; has {
+		t.Errorf("summary entry absorbed encrypted data: %#v", summary)
+	}
+	enc, _ := details[1].(map[string]any)
+	if enc["type"] != "reasoning.encrypted" || enc["data"] != "c2ln-more" {
+		t.Errorf("encrypted entry = %#v, want its own type and concatenated data", enc)
+	}
+}
+
+func TestReadSSEStreamReasoningDetailsParallelEncrypted(t *testing.T) {
+	// Parallel tool calls can produce several encrypted blocks sharing an
+	// index but carrying different ids. Their payloads must not concatenate.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"id":"a","data":"aaa"}]}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"id":"b","data":"bbb"}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	res, err := readSSEStream(strings.NewReader(stream), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	details, _ := res.assistant["reasoning_details"].([]any)
+	if len(details) != 2 {
+		t.Fatalf("reasoning_details = %#v, want 2 entries", res.assistant["reasoning_details"])
+	}
+	first, _ := details[0].(map[string]any)
+	second, _ := details[1].(map[string]any)
+	if first["data"] != "aaa" || second["data"] != "bbb" {
+		t.Errorf("data = %#v / %#v, want aaa / bbb (not concatenated)", first["data"], second["data"])
+	}
+}
+
+func TestReadSSEStreamReasoningDetailsKeylessEncrypted(t *testing.T) {
+	// Keyless encrypted blocks are opaque and must each get their own slot;
+	// the same-type fallback must not concatenate them.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"aaa"}]}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"bbb"}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	res, err := readSSEStream(strings.NewReader(stream), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	details, _ := res.assistant["reasoning_details"].([]any)
+	if len(details) != 2 {
+		t.Fatalf("reasoning_details = %#v, want 2 entries", res.assistant["reasoning_details"])
+	}
+	first, _ := details[0].(map[string]any)
+	second, _ := details[1].(map[string]any)
+	if first["data"] != "aaa" || second["data"] != "bbb" {
+		t.Errorf("data = %#v / %#v, want aaa / bbb (not concatenated)", first["data"], second["data"])
+	}
+}
+
+func TestReadSSEStreamReasoningDetailsNoDuplicateDisplay(t *testing.T) {
+	// A provider that streamed the thinking through delta.reasoning and then
+	// sends a trailing details-only chunk with the same text must display it
+	// once. The structured copy is still kept for replay.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning":"one "}}]}`,
+		`data: {"choices":[{"delta":{"reasoning":"two"}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"one two"}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var reasoning strings.Builder
+	res, err := readSSEStream(strings.NewReader(stream),
+		func(s string) { reasoning.WriteString(s) }, nil, nil)
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if got := reasoning.String(); got != "one two" {
+		t.Errorf("displayed reasoning = %q, want one two (no duplicate)", got)
+	}
+	details, _ := res.assistant["reasoning_details"].([]any)
+	if len(details) != 1 {
+		t.Fatalf("reasoning_details = %#v, want 1 entry", res.assistant["reasoning_details"])
+	}
+}
+
+func TestReadSSEStreamNullReasoningDetailsKeepsSiblingWarning(t *testing.T) {
+	// A null reasoning_details value is a known key but carries no detail;
+	// it must not mark the whole chunk handled and hide an unknown sibling.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_details":null,"foo":"bar"}}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var systems []string
+	if _, err := readSSEStream(strings.NewReader(stream), nil, nil,
+		func(s string) { systems = append(systems, s) }); err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if len(systems) != 1 || systems[0] != "unhandled delta keys: foo" {
+		t.Errorf("systems = %#v, want only the unknown sibling notice", systems)
+	}
+}
+
+func TestReadSSEStreamUnknownDeltaKeysStillWarn(t *testing.T) {
+	// The new known key must not swallow the diagnostic for everything else.
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"foo":"bar"}}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	var systems []string
+	if _, err := readSSEStream(strings.NewReader(stream), nil, nil,
+		func(s string) { systems = append(systems, s) }); err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	found := false
+	for _, s := range systems {
+		if s == "unhandled delta keys: foo" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("systems = %#v, want an unhandled-keys notice for foo", systems)
+	}
+}
+
 func TestNormalizeToolCallTypes(t *testing.T) {
 	// Sessions written before the stream fix (or by other frontends) can
 	// hold assistant tool_calls entries without a type; buildRequestBody
@@ -1511,6 +1824,7 @@ type scriptedReply struct {
 	content string        // plain content reply ("" = none)
 	tool    string        // tool-call reply: function name...
 	toolArg string        // ...and its raw JSON arguments
+	details []any         // reasoning_details emitted before the reply
 	status  int           // non-zero: respond with this HTTP status instead
 	hang    time.Duration // non-zero: sleep before responding
 }
@@ -1575,6 +1889,11 @@ func newScriptServer(t *testing.T, script ...scriptedReply) *scriptServer {
 				return
 			}
 			fmt.Fprintf(w, "data: %s\n", b)
+		}
+		if reply.details != nil {
+			write(map[string]any{"choices": []any{map[string]any{
+				"delta": map[string]any{"reasoning_details": reply.details},
+			}}})
 		}
 		switch {
 		case reply.tool != "":
@@ -1674,6 +1993,73 @@ func newNoteTool(t *testing.T) (Tool, *[]string) {
 			return "noted", nil
 		},
 	}, &calls
+}
+
+func TestAgentReplaysReasoningDetails(t *testing.T) {
+	// A tool-call turn's structured reasoning (including the encrypted
+	// signature block) must come back on the next request, unmodified, so
+	// OpenRouter can resume the model mid-thought.
+	details := []any{
+		map[string]any{
+			"type": "reasoning.text", "index": float64(0),
+			"format": "google-gemini-v1", "text": "need the file",
+			"signature": "sig-1",
+		},
+		map[string]any{
+			"type": "reasoning.encrypted", "index": float64(1),
+			"format": "google-gemini-v1", "data": "c2ln",
+		},
+	}
+	srv := newScriptServer(t,
+		scriptedReply{tool: "note", toolArg: `{"text":"x"}`, details: details},
+		scriptedReply{content: "done"},
+	)
+	note, calls := newNoteTool(t)
+	ag := &Agent{
+		Endpoint: srv.endpoint(),
+		APIKey:   "k",
+		Model:    "m",
+		Tools:    []Tool{note},
+	}
+
+	var out strings.Builder
+	if err := ag.Run(context.Background(), NewSession(), "go",
+		nil, func(s string) { out.WriteString(s) }, nil, nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "done" {
+		t.Errorf("reply = %q, want done", out.String())
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("tool calls = %d, want 1", len(*calls))
+	}
+	if srv.reqCount() != 2 {
+		t.Fatalf("requests = %d, want 2", srv.reqCount())
+	}
+
+	msgs := reqMessages(t, srv.request(t, 1))
+	var assistant map[string]any
+	for _, m := range msgs {
+		if m["role"] == "assistant" && m["tool_calls"] != nil {
+			assistant = m
+			break
+		}
+	}
+	if assistant == nil {
+		t.Fatalf("second request has no assistant tool-call message: %#v", msgs)
+	}
+	got, ok := assistant["reasoning_details"].([]any)
+	if !ok || len(got) != 2 {
+		t.Fatalf("replayed reasoning_details = %#v, want 2 entries", assistant["reasoning_details"])
+	}
+	text, _ := got[0].(map[string]any)
+	if text["text"] != "need the file" || text["signature"] != "sig-1" {
+		t.Errorf("replayed text entry = %#v, want text and signature", text)
+	}
+	enc, _ := got[1].(map[string]any)
+	if enc["type"] != "reasoning.encrypted" || enc["data"] != "c2ln" {
+		t.Errorf("replayed encrypted entry = %#v, want type and data", enc)
+	}
 }
 
 // ---------------------------------------------------------------------------

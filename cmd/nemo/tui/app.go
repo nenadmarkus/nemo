@@ -39,8 +39,13 @@ type ui struct {
 
 	cur   *block   // open streaming block (thinking/output)
 	tools []*block // open tool blocks
-	dirty bool
-	spin  int
+	// notices are system lines emitted while a streaming block is open.
+	// They are committed after it closes so scrollback keeps the order the
+	// events happened in (finish_reason follows the thinking it ends instead
+	// of printing above it).
+	notices []*block
+	dirty   bool
+	spin    int
 
 	running   bool
 	unwinding bool
@@ -262,7 +267,13 @@ func (u *ui) onContent(s string) {
 }
 
 func (u *ui) onSystem(s string) {
-	u.finalizeBlock(newBlock(bSystem, s))
+	b := newBlock(bSystem, s)
+	if u.cur != nil {
+		u.notices = append(u.notices, b)
+		u.dirty = true
+		return
+	}
+	u.finalizeBlock(b)
 }
 
 func (u *ui) onToolStart(id, name, args string) {
@@ -300,6 +311,20 @@ func (u *ui) closeCur() {
 	if u.cur != nil {
 		u.finalizeBlock(u.cur)
 		u.cur = nil
+	}
+	u.flushNotices()
+}
+
+// flushNotices commits system notices queued behind the streaming block that
+// just closed, preserving their arrival order.
+func (u *ui) flushNotices() {
+	if len(u.notices) == 0 {
+		return
+	}
+	pending := u.notices
+	u.notices = nil
+	for _, b := range pending {
+		u.finalizeBlock(b)
 	}
 }
 
