@@ -5,7 +5,10 @@
 // passed with -config: either a path to a JSON file or the JSON text
 // itself; the flag is required, and there are no implicit defaults. An
 // optional system_prompt field in the config replaces nemo's default
-// standing instructions; when it is empty, the default applies. When stdin
+// standing instructions; when it is empty, the default applies. An optional
+// extra object holds any other request-body keys (reasoning, provider
+// routing hints, ...) and is merged verbatim, except for the keys nemo
+// itself sets. When stdin
 // is a terminal nemo runs an interactive TUI (transcript plus live prompt);
 // -plain selects the line-based REPL, which is also the fallback for
 // non-tty use. Ctrl+C aborts the running turn; "exit" or Ctrl-D quits. With -task <string>
@@ -52,15 +55,17 @@ type config struct {
 	BaseURL      string         `json:"base_url"` // e.g. "https://api.openai.com/v1"
 	Model        string         `json:"model"`
 	APIKey       string         `json:"api_key"`
-	Provider     map[string]any `json:"provider"`      // routing hints
 	Temperature  *float64       `json:"temperature"`   // nil = provider default
 	MaxTokens    int            `json:"max_tokens"`    // 0 = provider default
 	SystemPrompt string         `json:"system_prompt"` // "" = nemo's default standing instructions
+	Extra        map[string]any `json:"extra"`         // other request-body keys, merged verbatim
 }
 
 // loadConfig parses the -config value: a path to a JSON config file if one
 // exists on disk, otherwise the JSON text itself (mirroring -task). Inline
-// parse errors never echo the value, which may hold the API key.
+// parse errors never echo the value, which may hold the API key. The
+// returned config is refused when extra reaches into a key nemo itself
+// sets (reservedRequestKeys in the library).
 func loadConfig(value string) (config, error) {
 	data, fromFile := []byte(value), false
 	if !strings.HasPrefix(strings.TrimSpace(value), "{") {
@@ -70,12 +75,19 @@ func loadConfig(value string) (config, error) {
 		}
 		data, fromFile = b, true
 	}
+	where := "config"
+	if fromFile {
+		where = "config " + value
+	}
 	var cfg config
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		if fromFile {
 			return config{}, fmt.Errorf("config %s: %w", value, err)
 		}
 		return config{}, fmt.Errorf("config: invalid JSON: %w", err)
+	}
+	if err := nemo.ValidateExtra(&nemo.Agent{Extra: cfg.Extra}); err != nil {
+		return config{}, fmt.Errorf("%s: %w", where, err)
 	}
 	return cfg, nil
 }
@@ -108,7 +120,7 @@ func buildAgent(cfg config) *nemo.Agent {
 		APIKey:       cfg.APIKey,
 		Model:        cfg.Model,
 		Tools:        nemo.DefaultTools(webpImageURL, gitFilter),
-		Provider:     cfg.Provider,
+		Extra:        cfg.Extra,
 		Temperature:  cfg.Temperature,
 		MaxTokens:    cfg.MaxTokens,
 		SystemPrompt: nemo.ResolveSystemPrompt(cfg.SystemPrompt),
@@ -119,7 +131,7 @@ func buildAgent(cfg config) *nemo.Agent {
 		APIKey:            cfg.APIKey,
 		Model:             cfg.Model,
 		Tools:             nemo.DefaultTools(webpImageURL, gitFilter),
-		Provider:          cfg.Provider,
+		Extra:             cfg.Extra,
 		Temperature:       cfg.Temperature,
 		MaxTokens:         cfg.MaxTokens,
 		MaxToolIterations: subagentMaxIterations,

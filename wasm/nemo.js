@@ -16,8 +16,9 @@
 //   await run.send("follow-up");                // same conversation
 //   run.cancel();                               // abort mid-stream
 //
-// config = {endpoint, api_key, model, provider?, temperature?, max_tokens?,
-// system_prompt?, max_tool_iterations?, tools? (array of tool names)}.
+// config = {endpoint, api_key, model, temperature?, max_tokens?,
+// system_prompt?, max_tool_iterations?, tools? (array of tool names),
+// extra? (any other request-body keys, e.g. {reasoning:{effort:"xhigh"}})}.
 //
 // The browser talks to the LLM endpoint directly (the wasm module uses
 // fetch), so the endpoint must send CORS headers allowing your origin.
@@ -117,8 +118,9 @@
 		// run(config, prompt) starts a conversation and returns its handle.
 		run(config, prompt) {
 			const cfg = config || {};
+			this._lastRejection = "";
 			const id = this.raw.startRun(JSON.stringify(cfg), prompt || "");
-			if (id < 0) throw new Error("startRun rejected the config (invalid JSON)");
+			if (id < 0) throw new Error(this._lastRejection || "startRun rejected the config");
 			const handle = new RunHandle(this, id, cfg);
 			this._runs.set(id, handle);
 			return handle;
@@ -130,6 +132,7 @@
 		}
 
 		_finish(ev) {
+			if (ev.run === -1 && ev.error) this._lastRejection = ev.error;
 			const run = this._runs.get(ev.run);
 			if (run) run._done(ev);
 			if (this.ondone) this.ondone(ev);
@@ -164,9 +167,9 @@
 		// Returns the new done promise.
 		send(message, config) {
 			const cfg = config || this._config;
-			this._config = cfg;
-			this.api.raw.send(this.id, JSON.stringify(cfg), message);
 			this.done = new Promise(resolve => { this._resolveDone = resolve; });
+			const id = this.api.raw.send(this.id, JSON.stringify(cfg), message);
+			if (id >= 0) this._config = cfg;
 			return this.done;
 		}
 

@@ -295,20 +295,24 @@ type runConfig struct {
 	BaseURL      string          `json:"base_url"`
 	APIKey       string          `json:"api_key"`
 	Model        string          `json:"model"`
-	Provider     map[string]any  `json:"provider"`
 	Temperature  *float64        `json:"temperature"`
 	MaxTokens    int             `json:"max_tokens"`
 	SystemPrompt string          `json:"system_prompt"`
 	MaxIter      int             `json:"max_tool_iterations"`
 	Tools        json.RawMessage `json:"tools"` // "" = all JS-registered tools; otherwise a JSON array of names
+	Extra        map[string]any  `json:"extra"` // other request-body keys, merged verbatim
 }
 
 // normalize folds base_url into endpoint, appending /chat/completions
 // when the base is an API root rather than the full URL. Without an
 // endpoint at all, Go's http client would POST to the page's own origin
 // — a static server answering 501 — so an empty value fails fast with a
-// message naming the field instead.
+// message naming the field instead. extra reaching into a key nemo itself
+// sets is likewise rejected here, before a request is made.
 func (c *runConfig) normalize() error {
+	if err := nemo.ValidateExtra(&nemo.Agent{Extra: c.Extra}); err != nil {
+		return err
+	}
 	if c.Endpoint == "" {
 		c.Endpoint = c.BaseURL
 	}
@@ -414,7 +418,7 @@ func driveRun(id int, ctx context.Context, r *run, cfg runConfig, tools []nemo.T
 		Endpoint:          cfg.Endpoint,
 		APIKey:            cfg.APIKey,
 		Model:             cfg.Model,
-		Provider:          cfg.Provider,
+		Extra:             cfg.Extra,
 		Temperature:       cfg.Temperature,
 		MaxTokens:         cfg.MaxTokens,
 		MaxToolIterations: cfg.MaxIter,

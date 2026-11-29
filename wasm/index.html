@@ -123,12 +123,29 @@ async function startTurn(text) {
 	if (!cfg) return;
 	$("send").disabled = true;
 	$("stop").hidden = false;
-	if (!run) {
-		run = nemo.run(cfg, text);
-		wire(run);
-	} else {
-		run.send(text, cfg);
+	try {
+		if (!run) {
+			run = nemo.run(cfg, text);
+			wire(run);
+		} else {
+			watchDone(run.send(text, cfg));
+		}
+	} catch (e) {
+		$("send").disabled = false;
+		$("stop").hidden = true;
+		$("cfg").classList.add("err");
+		add("system", e.message);
 	}
+}
+
+function watchDone(done) {
+	done.then(ev => {
+		$("send").disabled = false;
+		$("stop").hidden = true;
+		const err = ev.error ? cleanErr(ev.error) : "";
+		if (ev.usage) add("system", (err || "done") + " — " + ev.usage);
+		else add("system", err || "done");
+	}).catch(() => { /* never rejects before done resolves */ });
 }
 
 function wire(run) {
@@ -158,13 +175,7 @@ function wire(run) {
 		transcript.scrollTop = transcript.scrollHeight;
 		reasoning = null;
 	});
-	run.done.then(ev => {
-		$("send").disabled = false;
-		$("stop").hidden = true;
-		const err = ev.error ? cleanErr(ev.error) : "";
-		if (ev.usage) add("system", (err || "done") + " — " + ev.usage);
-		else add("system", err || "done");
-	}).catch(() => { /* never rejects before done resolves */ });
+	watchDone(run.done);
 }
 
 // cleanErr turns an upstream error blob into a readable line: strips

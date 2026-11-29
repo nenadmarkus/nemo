@@ -12,7 +12,7 @@ functions registered at runtime.
 | `nemo.js` | browser glue: `Nemo.load()` → promise/event front end over the raw API |
 | `index.html` | demo chat UI with three page-provided tools |
 | `build.sh` | builds `nemo.wasm`, copies Go's `wasm_exec.js` next to it |
-| `smoke.mjs` | end-to-end test under Node: fake OpenAI endpoint, real module, 27 checks |
+| `smoke.mjs` | end-to-end test under Node: fake OpenAI endpoint, real module |
 
 ## Build & run
 
@@ -52,7 +52,7 @@ run.cancel();                                // abort mid-stream
 run.history(); run.usage();                  // session introspection
 ```
 
-`config` accepts both schemas — `{"endpoint": "<full chat-completions URL>"}` or the terminal client's `{"base_url": "<API root>"}` (…/chat/completions is appended for you) — plus `api_key`, `model`, `provider?`, `temperature?`, `max_tokens?`, `system_prompt?`, `max_tool_iterations?`, and `tools?`, being an array of registered tool names (default: all of them). Every event carries its `run` id, so several conversations can share one set of sinks. A tool's `run` may throw; the error becomes that call's tool result and the model sees it.
+`config` accepts both schemas — `{"endpoint": "<full chat-completions URL>"}` or the terminal client's `{"base_url": "<API root>"}` (…/chat/completions is appended for you) — plus `api_key`, `model`, `temperature?`, `max_tokens?`, `system_prompt?`, `max_tool_iterations?`, `tools?`, being an array of registered tool names (default: all of them), and `extra?`, any other request-body keys (`{"extra": {"reasoning": {"effort": "xhigh"}}}`) merged verbatim, except for the keys nemo itself sets (rejected up front). Every event carries its `run` id, so several conversations can share one set of sinks. A tool's `run` may throw; the error becomes that call's tool result and the model sees it.
 
 ## Events, from the module itself
 

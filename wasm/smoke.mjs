@@ -21,6 +21,7 @@ import { readFile } from "node:fs/promises";
 const events = []; // every event the bridge emitted, for assertions
 const byRun = new Map();
 let served = 0; // POSTs handled
+let lastEcho = null; // last request body sent to /echo
 
 function sse(res, chunks) {
 	res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -91,6 +92,17 @@ const server = createServer((req, res) => {
 		if (req.url.startsWith("/hanging")) {
 			res.writeHead(200, { "Content-Type": "text/event-stream" });
 			return; // socket stays open
+		}
+
+		// /echo: answer immediately; the request body is kept in lastEcho
+		// so a test can assert which extra keys reached the endpoint.
+		if (req.url.startsWith("/echo")) {
+			lastEcho = JSON.parse(body);
+			sse(res, [
+				{ choices: [{ delta: { content: "ok" } }] },
+				{ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } },
+			]);
+			return;
 		}
 
 		res.writeHead(404).end();
@@ -236,6 +248,39 @@ function check(name, cond) {
 	check("missing endpoint made no request", served === servedBefore);
 }
 
+// --- test 6b: extra request keys ------------------------------------------
+{
+	// extra is merged verbatim into the top level of the request body ...
+	const cfg = { endpoint: base + "/echo", model: "m", api_key: "k",
+		extra: { reasoning: { effort: "xhigh" }, provider: { order: ["Google"] } } };
+	const { id, doneEvent } = await turn(cfg, "hi");
+	const echo = lastEcho || {};
+	check("extra: turn ok", doneEvent.error === "" && content(id) === "ok");
+	check("extra: reasoning merged verbatim", JSON.stringify(echo.reasoning) === JSON.stringify({ effort: "xhigh" }));
+	check("extra: provider merged verbatim", JSON.stringify(echo.provider) === JSON.stringify({ order: ["Google"] }));
+	check("extra: owned keys intact", echo.model === "m" && echo.stream === true && echo.tool_choice === "auto");
+
+	// ... but may not reach into a key nemo itself sets: rejected up front.
+	const servedBefore = served;
+	const bad = api.startRun(JSON.stringify({ endpoint: base + "/greedy", model: "m", api_key: "k",
+		extra: { max_tokens: 99, stream: false } }), "hi");
+	check("extra: reserved key rejected", bad === -1);
+	check("extra: reserved key made no request", served === servedBefore);
+	check("extra: rejection names the keys", events.some(e => e.kind === "done" && e.run === -1 &&
+		/max_tokens/.test(e.error) && /stream/.test(e.error)));
+
+	// no extra: nothing extra is sent.
+	lastEcho = null;
+	await turn({ endpoint: base + "/echo", model: "m", api_key: "k" }, "hi");
+	const keys = Object.keys(echoKeys(lastEcho)).sort().join(",");
+	check("no extra: request has only nemo's keys",
+		keys === ["messages", "model", "stream", "stream_options", "tool_choice", "tools"].sort().join(","));
+}
+
+function echoKeys(body) {
+	return body && typeof body === "object" ? body : {};
+}
+
 // --- test 7: send() while busy supersedes the in-flight turn --------------
 {
 	// Start a turn that hangs mid-stream, then send() on the same id:
@@ -290,6 +335,19 @@ function check(name, cond) {
 	const d3 = await h.done;
 	check("wrapper: cancel resolves done", /context canceled/.test(d3.error));
 	check("wrapper: global ondone fired", ondoneSeen !== null);
+
+	// wrapper config validation: run() throws the real reason; send() resolves done with the error.
+	let runErr = "";
+	try {
+		nemo.run({ endpoint: base + "/greedy", model: "m", api_key: "k", extra: { stream: false } }, "hi");
+	} catch (e) { runErr = e.message; }
+	check("wrapper: run() throws real rejection reason", /stream/.test(runErr));
+
+	const badSend = await run.send("again", { endpoint: base + "/greedy", model: "m", api_key: "k", extra: { max_tokens: 1 } });
+	check("wrapper: send() resolves done on rejected config", /max_tokens/.test(badSend.error));
+	// A rejected send() must not clobber the run's previous valid config.
+	const afterBad = await run.send("still works");
+	check("wrapper: send() preserves prior config after rejection", afterBad.error === "");
 }
 
 // --- wrap up --------------------------------------------------------------

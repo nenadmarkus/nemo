@@ -7,11 +7,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -228,5 +230,104 @@ func TestBuildAgentSubagent(t *testing.T) {
 	}
 	if !strings.Contains(gotPrompt, ag.SystemPrompt) {
 		t.Error("subagent prompt dropped the resolved standing instructions")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// config: extra request keys.
+// ---------------------------------------------------------------------------
+
+// TestLoadConfigExtra pins that extra is read from the config and that a
+// reserved key inside it fails the load, naming the key — rather than
+// being dropped silently at request time.
+func TestLoadConfigExtra(t *testing.T) {
+	// Inline JSON: extra passes through as decoded.
+	cfg, err := loadConfig(`{"base_url":"https://example.test/v1","model":"m","api_key":"k",
+		"extra":{"reasoning":{"effort":"xhigh"},"provider":{"order":["Google"]}}}`)
+	if err != nil {
+		t.Fatalf("valid extra: %v", err)
+	}
+	reasoning, _ := cfg.Extra["reasoning"].(map[string]any)
+	if reasoning["effort"] != "xhigh" {
+		t.Errorf("extra.reasoning = %#v, want effort xhigh", cfg.Extra["reasoning"])
+	}
+
+	// A reserved key is refused, whatever its value.
+	for _, key := range []string{"max_tokens", "model", "stream", "stream_options"} {
+		_, err := loadConfig(fmt.Sprintf(`{"base_url":"https://example.test/v1","model":"m","api_key":"k","extra":{%q:1}}`, key))
+		if err == nil {
+			t.Errorf("extra.%s: accepted, want error", key)
+			continue
+		}
+		if !errors.Is(err, nemo.ErrReservedExtraKey) || !strings.Contains(err.Error(), key) {
+			t.Errorf("extra.%s: error %q does not name the key / wrap ErrReservedExtraKey", key, err)
+		}
+	}
+
+	// Same from a file, with the path in front of the message.
+	path := filepath.Join(t.TempDir(), "config.json")
+	mustWrite(t, path, `{"model":"m","api_key":"k","extra":{"tools":[]}}`)
+	_, err = loadConfig(path)
+	if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "tools") {
+		t.Errorf("file config with reserved key: got %v, want error naming %s and tools", err, path)
+	}
+
+	// The error must never echo the config text (it holds the api key).
+	_, err = loadConfig(`{"api_key":"sk-secret-123","extra":{"messages":[]}}`)
+	if err != nil && strings.Contains(err.Error(), "sk-secret-123") {
+		t.Errorf("error leaks the api key: %v", err)
+	}
+}
+
+// TestBuildAgentExtra pins that extra reaches both agents built here: the
+// root and, like every other model knob, the subagent it delegates to.
+func TestBuildAgentExtra(t *testing.T) {
+	cfg := config{
+		BaseURL: "https://example.test/v1", APIKey: "k", Model: "m",
+		Extra: map[string]any{"reasoning": map[string]any{"effort": "high"}},
+	}
+	ag := buildAgent(cfg)
+	if !reflect.DeepEqual(ag.Extra, cfg.Extra) {
+		t.Errorf("root extra = %#v, want %#v", ag.Extra, cfg.Extra)
+	}
+
+	var subTool nemo.Tool
+	for _, tt := range ag.Tools {
+		if tt.Name == "subagent" {
+			subTool = tt
+		}
+	}
+	if subTool.Name == "" {
+		t.Fatal("root agent lacks the delegation tool")
+	}
+
+	// Run one delegation against a fake endpoint and inspect what the
+	// child sent: the extra must be in its request body.
+	var gotReasoning any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("bad request body: %v", err)
+			return
+		}
+		gotReasoning = req["reasoning"]
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"+
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg.BaseURL = srv.URL + "/chat/completions"
+	ag = buildAgent(cfg)
+	for _, tt := range ag.Tools {
+		if tt.Name == "subagent" {
+			subTool = tt
+		}
+	}
+	if _, err := subTool.Handler(context.Background(), map[string]any{"task": "t"}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"effort": "high"}
+	if !reflect.DeepEqual(gotReasoning, want) {
+		t.Errorf("subagent request reasoning = %#v, want %#v (extra inherited)", gotReasoning, want)
 	}
 }

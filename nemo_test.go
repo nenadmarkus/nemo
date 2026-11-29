@@ -1257,7 +1257,7 @@ func TestResolveSystemPrompt(t *testing.T) {
 
 // TestBuildRequestBody pins that optional request knobs ride along only
 // when set, so a zero-config agent produces the same payload as before
-// temperature/max_tokens existed.
+// temperature/max_tokens/extra existed.
 func TestBuildRequestBody(t *testing.T) {
 	temp := 0.7
 	zero := 0.0
@@ -1271,7 +1271,7 @@ func TestBuildRequestBody(t *testing.T) {
 			t.Errorf("minimal agent: %s missing from request body", k)
 		}
 	}
-	for _, k := range []string{"provider", "temperature", "max_tokens"} {
+	for _, k := range []string{"reasoning", "provider", "temperature", "max_tokens"} {
 		if _, ok := body[k]; ok {
 			t.Errorf("minimal agent: %s should be omitted", k)
 		}
@@ -1281,20 +1281,37 @@ func TestBuildRequestBody(t *testing.T) {
 	}
 
 	// Everything set: values pass through verbatim.
+	extra := map[string]any{
+		"provider":  map[string]any{"order": []string{"DeepSeek"}},
+		"reasoning": map[string]any{"effort": "xhigh"},
+	}
 	body = buildRequestBody(&Agent{
 		Model:       "m",
-		Provider:    map[string]any{"order": []string{"DeepSeek"}},
+		Extra:       extra,
 		Temperature: &temp,
 		MaxTokens:   4096,
 	}, msgs, specs)
 	if _, ok := body["provider"]; !ok {
-		t.Error("provider set: missing from request body")
+		t.Error("extra: provider missing from request body")
+	}
+	if got, ok := body["reasoning"].(map[string]any); !ok || got["effort"] != "xhigh" {
+		t.Errorf("extra: reasoning = %#v, want effort xhigh", body["reasoning"])
 	}
 	if got, ok := body["temperature"].(float64); !ok || got != temp {
 		t.Errorf("temperature set: got %#v, want %v", body["temperature"], temp)
 	}
 	if got, ok := body["max_tokens"].(int); !ok || got != 4096 {
 		t.Errorf("max_tokens set: got %#v, want 4096", body["max_tokens"])
+	}
+
+	// An empty extra map is the unset case, same as nil: nothing is added
+	// (in particular no empty top-level "extra" key).
+	body = buildRequestBody(&Agent{Model: "m", Extra: map[string]any{}}, msgs, specs)
+	if _, ok := body["extra"]; ok {
+		t.Error("empty extra: should be omitted")
+	}
+	if len(body) != 4 {
+		t.Errorf("empty extra: got %d keys, want 4: %#v", len(body), body)
 	}
 
 	// A zero temperature is an explicit request (nil is the unset case);
@@ -1305,6 +1322,103 @@ func TestBuildRequestBody(t *testing.T) {
 	}
 	if _, ok := body["max_tokens"]; ok {
 		t.Error("max_tokens = 0 should be omitted")
+	}
+}
+
+// TestBuildRequestBodyExtraReservedKeys pins the defense in depth behind
+// ValidateExtra: even an agent nobody validated cannot get a reserved key
+// through — nemo's own value wins, and Extra itself is left untouched.
+func TestBuildRequestBodyExtraReservedKeys(t *testing.T) {
+	msgs := []map[string]any{{"role": "user", "content": "hi"}}
+	specs := []map[string]any{{"type": "function"}}
+	temp := 0.5
+	extra := map[string]any{
+		"model":          "hijacked",
+		"messages":       []any{},
+		"tools":          []any{},
+		"tool_choice":    "none",
+		"temperature":    9.9,
+		"max_tokens":     1,
+		"stream":         false,
+		"stream_options": map[string]any{"include_usage": false},
+		"reasoning":      map[string]any{"effort": "low"},
+	}
+	before := len(extra)
+	body := buildRequestBody(&Agent{Model: "m", Extra: extra, Temperature: &temp, MaxTokens: 7}, msgs, specs)
+
+	if body["model"] != "m" || body["tool_choice"] != "auto" {
+		t.Errorf("owned keys clobbered: %#v", body)
+	}
+	if got, _ := body["messages"].([]map[string]any); len(got) != 1 || got[0]["content"] != "hi" {
+		t.Errorf("messages clobbered: %#v", body["messages"])
+	}
+	if got, ok := body["temperature"].(float64); !ok || got != temp {
+		t.Errorf("temperature = %#v, want %v", body["temperature"], temp)
+	}
+	if got, ok := body["max_tokens"].(int); !ok || got != 7 {
+		t.Errorf("max_tokens = %#v, want 7", body["max_tokens"])
+	}
+	// stream/stream_options are set by llmCallStream, after this returns;
+	// here they must simply be absent rather than taken from extra.
+	if _, ok := body["stream"]; ok {
+		t.Error("extra.stream must not be merged")
+	}
+	if _, ok := body["stream_options"]; ok {
+		t.Error("extra.stream_options must not be merged")
+	}
+	// The non-reserved key still rides along.
+	if got, ok := body["reasoning"].(map[string]any); !ok || got["effort"] != "low" {
+		t.Errorf("reasoning = %#v, want effort low", body["reasoning"])
+	}
+	// Extra is read, never mutated (no deleting reserved keys in place).
+	if len(extra) != before {
+		t.Errorf("extra mutated: %d keys before, %d after", before, len(extra))
+	}
+	if _, ok := extra["model"]; !ok {
+		t.Error("extra.model was deleted in place")
+	}
+}
+
+// TestValidateExtra pins the startup check: any key is fine except the
+// ones nemo sets itself, and the error names every offender at once.
+func TestValidateExtra(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra map[string]any
+		want  string // "" = valid
+	}{
+		{"nil", nil, ""},
+		{"empty", map[string]any{}, ""},
+		{"free keys", map[string]any{"reasoning": "x", "provider": map[string]any{}, "verbosity": 1.0}, ""},
+		{"one reserved", map[string]any{"max_tokens": 99.0, "reasoning": "x"}, "max_tokens"},
+		{"two reserved, sorted", map[string]any{"stream": false, "model": "x", "reasoning": "x"}, "model, stream"},
+		{"every reserved", map[string]any{
+			"model": 1, "messages": 1, "tools": 1, "tool_choice": 1,
+			"temperature": 1, "max_tokens": 1, "stream": 1, "stream_options": 1,
+		}, "max_tokens, messages, model, stream, stream_options, temperature, tool_choice, tools"},
+	}
+	if err := ValidateExtra(nil); err != nil {
+		t.Errorf("nil agent: got error %v, want nil", err)
+	}
+	for _, tc := range cases {
+		ag := &Agent{Extra: tc.extra}
+		err := ValidateExtra(ag)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: got error %v, want nil", tc.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: accepted, want error naming %q", tc.name, tc.want)
+			continue
+		}
+		if !errors.Is(err, ErrReservedExtraKey) {
+			t.Errorf("%s: error %v does not wrap ErrReservedExtraKey", tc.name, err)
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error %q does not name %q", tc.name, err, tc.want)
+		}
 	}
 }
 
@@ -1606,7 +1720,7 @@ func TestSubagentUsesAgentAsIs(t *testing.T) {
 		Endpoint:          srv.endpoint(),
 		APIKey:            "k",
 		Model:             "child-model",
-		Provider:          map[string]any{"order": []string{"DeepSeek"}},
+		Extra:             map[string]any{"provider": map[string]any{"order": []string{"DeepSeek"}}},
 		Temperature:       &temp,
 		MaxTokens:         128,
 		MaxToolIterations: 7,

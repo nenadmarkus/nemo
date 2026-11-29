@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1895,11 +1896,54 @@ type Agent struct {
 	APIKey            string
 	Model             string
 	Tools             []Tool
-	Provider          map[string]any // nil = omit from the request
+	Extra             map[string]any // nil/empty = omit; other request keys, see ValidateExtra
 	Temperature       *float64       // nil = omit from the request
 	MaxTokens         int            // 0 = omit from the request
 	MaxToolIterations int            // 0 = unbounded; >0 caps iterations per turn
 	SystemPrompt      string
+}
+
+// reservedRequestKeys are the top-level request-body keys nemo itself
+// writes. Extra may carry any other key; these are refused, because an
+// override would be either silently ignored (later writes win: stream,
+// stream_options) or would quietly undo a typed field (model, messages,
+// tools, ...). ValidateExtra enforces it; buildRequestBody also skips
+// them, so an embedder that skips validation gets omission, never a
+// clobbered request.
+var reservedRequestKeys = map[string]bool{
+	"model":          true,
+	"messages":       true,
+	"tools":          true,
+	"tool_choice":    true,
+	"temperature":    true,
+	"max_tokens":     true,
+	"stream":         true,
+	"stream_options": true,
+}
+
+// ErrReservedExtraKey is wrapped into the error ValidateExtra returns for
+// an Extra key that nemo owns; the message names the offending keys.
+var ErrReservedExtraKey = errors.New("extra: reserved request key")
+
+// ValidateExtra reports whether ag.Extra holds only keys nemo does not
+// itself set on the request. Callers that build an agent from external
+// configuration call it once, up front, so a bad key fails the config
+// instead of being silently dropped at request time.
+func ValidateExtra(ag *Agent) error {
+	if ag == nil {
+		return nil
+	}
+	var bad []string
+	for k := range ag.Extra {
+		if reservedRequestKeys[k] {
+			bad = append(bad, k)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Strings(bad)
+	return fmt.Errorf("%w: %s", ErrReservedExtraKey, strings.Join(bad, ", "))
 }
 
 // ErrMaxIterations is wrapped into the error Run returns when the agent
@@ -1961,8 +2005,9 @@ func normalizeToolCallTypes(messages []map[string]any) []map[string]any {
 
 // buildRequestBody assembles the chat-completions request payload from the
 // agent's static configuration: model, history, and tool specs are always
-// present, while optional knobs (provider routing hints, temperature,
-// max_tokens) ride along only when set.
+// present, while optional knobs (Extra request keys, temperature,
+// max_tokens) ride along only when set. Extra is merged last and cannot
+// replace the keys nemo writes itself (see reservedRequestKeys).
 func buildRequestBody(ag *Agent, messages []map[string]any, specs []map[string]any) map[string]any {
 	reqBody := map[string]any{
 		"model":       ag.Model,
@@ -1970,14 +2015,18 @@ func buildRequestBody(ag *Agent, messages []map[string]any, specs []map[string]a
 		"tools":       specs,
 		"tool_choice": "auto",
 	}
-	if ag.Provider != nil {
-		reqBody["provider"] = ag.Provider
-	}
 	if ag.Temperature != nil {
 		reqBody["temperature"] = *ag.Temperature
 	}
 	if ag.MaxTokens > 0 {
 		reqBody["max_tokens"] = ag.MaxTokens
+	}
+	// Values pass through verbatim; the map itself is never mutated, so
+	// Extra stays reusable across iterations and agents.
+	for k, v := range ag.Extra {
+		if !reservedRequestKeys[k] {
+			reqBody[k] = v
+		}
 	}
 	return reqBody
 }

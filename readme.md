@@ -2,6 +2,38 @@
 go run cmd/nemo/main.go --config "$(cat ~/.nemo/config.json)" --task "read table.png and transform it into markdown"
 ```
 
+## Config
+
+`--config` takes a path to a JSON file or the JSON text itself. The typed
+fields are `base_url`, `model`, `api_key`, `temperature`, `max_tokens` and
+`system_prompt`; everything else the endpoint accepts goes into `extra`,
+whose keys are merged verbatim into the top level of the request body:
+
+```json
+{
+  "base_url": "https://openrouter.ai/api/v1",
+  "model": "google/gemini-4-neon",
+  "api_key": "...",
+  "extra": {
+    "reasoning": { "effort": "xhigh" },
+    "provider": { "order": ["Google"] }
+  }
+}
+```
+
+`extra` is provider-specific and passed through unread — the same config
+key means nothing to a different endpoint, which rejects or ignores it on
+its own terms. The keys nemo sets itself (`model`, `messages`, `tools`,
+`tool_choice`, `temperature`, `max_tokens`, `stream`, `stream_options`)
+are refused in `extra` at startup; use the typed field where one exists.
+
+Reasoning effort is a share of the output-token limit, and reasoning
+tokens are billed against `max_tokens` on most providers. With `max_tokens`
+unset (nemo's default) the provider's own ceiling applies; a small
+`max_tokens` combined with a high effort can be spent entirely on
+reasoning, which ends the turn with `finish_reason: "length"` and no
+visible answer. Raise `max_tokens` or lower the effort if that happens.
+
 ## Containerization
 
 `docker build -t nemo .`
