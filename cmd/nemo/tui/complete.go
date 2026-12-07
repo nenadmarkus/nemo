@@ -16,21 +16,13 @@ const completeCap = 20
 // fileCompleter implements terminal.Completer over the filesystem.
 type fileCompleter struct{}
 
-// Complete returns candidate suffixes for the token ending at cursor:
-// cwd entries for a bare token, directory contents when the token carries
-// a path prefix (~ expands to the home directory), and exit/quit for a
-// first word.
-func (fileCompleter) Complete(line string, cursor int) []string {
-	if cursor > len(line) {
-		cursor = len(line)
-	}
-	left := line[:cursor]
-	start := strings.LastIndexAny(left, " \t\n") + 1
-	token := left[start:]
-
+// Complete returns candidate suffixes for token: cwd entries for a bare
+// token, directory contents when the token carries a path prefix (~
+// expands to the home directory), and exit/quit for a first word.
+func (fileCompleter) Complete(token string, first bool) []string {
 	// First word: built-in commands (falling through to file completion
 	// when none apply).
-	if start == 0 && token != "" && !strings.Contains(token, "/") {
+	if first && token != "" && !strings.Contains(token, "/") {
 		var cands []string
 		for _, cmd := range []string{"exit", "quit"} {
 			if strings.HasPrefix(cmd, token) && cmd != token {

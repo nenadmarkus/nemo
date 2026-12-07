@@ -4,7 +4,19 @@ import "testing"
 
 type fakeCompleter struct{ cands []string }
 
-func (f fakeCompleter) Complete(line string, cursor int) []string { return f.cands }
+func (f fakeCompleter) Complete(token string, first bool) []string { return f.cands }
+
+// recCompleter records what the editor hands over.
+type recCompleter struct {
+	tok   string
+	first bool
+	cands []string
+}
+
+func (r *recCompleter) Complete(token string, first bool) []string {
+	r.tok, r.first = token, first
+	return r.cands
+}
 
 func TestEditorBasics(t *testing.T) {
 	e := NewEditor(nil)
@@ -108,6 +120,34 @@ func TestEditorCompletion(t *testing.T) {
 	}
 	if len(e2.Pending()) != 0 {
 		t.Fatal("single candidate must not open a cycle")
+	}
+}
+
+// TestEditorCompletionHandoff pins what the completer is given: the runes
+// left of the cursor and whether they begin the buffer. The completer must
+// never see the whole line plus a cursor index — a rune index read as a
+// byte offset cut the token short and doubled its tail.
+func TestEditorCompletionHandoff(t *testing.T) {
+	c := &recCompleter{cands: []string{"mo.go", "mo_test.go"}}
+	e := NewEditor(c)
+	e.Insert("смотри ne") // multi-byte runes before the token
+	e.Key(Key{Name: KeyTab})
+	if c.tok != "ne" || c.first {
+		t.Fatalf("completer got (%q, %v), want (\"ne\", false)", c.tok, c.first)
+	}
+	if got := e.Text(); got != "смотри nemo" {
+		t.Fatalf("text = %q, want %q", got, "смотри nemo")
+	}
+	if got := e.Pending(); got[0] != "nemo.go" || got[1] != "nemo_test.go" {
+		t.Fatalf("pending = %v, want [nemo.go nemo_test.go]", got)
+	}
+
+	c2 := &recCompleter{cands: []string{"it"}}
+	e2 := NewEditor(c2)
+	e2.Insert("ex")
+	e2.Key(Key{Name: KeyTab})
+	if c2.tok != "ex" || !c2.first {
+		t.Fatalf("completer got (%q, %v), want (\"ex\", true)", c2.tok, c2.first)
 	}
 }
 

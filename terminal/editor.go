@@ -299,7 +299,7 @@ func (e *Editor) complete() {
 		tokStart--
 	}
 	token := string(e.buf[tokStart:e.cur])
-	cands := e.completer.Complete(string(e.buf), e.cur)
+	cands := e.completer.Complete(token, tokStart == 0)
 	if len(cands) <= 1 {
 		if len(cands) == 1 {
 			e.Insert(cands[0])
