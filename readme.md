@@ -36,7 +36,9 @@ visible answer. Raise `max_tokens` or lower the effort if that happens.
 
 ## Containerization
 
-`docker build -t nemo .`
+```
+docker build -t nemo .   # or: podman build -t nemo .
+```
 
 The container runs with a read-only root filesystem. The writable locations are:
 
@@ -47,16 +49,17 @@ The container runs with a read-only root filesystem. The writable locations are:
 - `/tmp` — a tmpfs for scratch files and built binaries
 
 Because `/home/nemo` is a named volume, installs survive between runs and
-`docker run --rm` does not throw them away. Remove the volume to start from a
-clean toolchain:
+`--rm` does not throw them away. Remove the volume to start from a clean
+toolchain:
 
 ```
-docker volume rm nemo-home
+docker volume rm nemo-home   # or: podman volume rm nemo-home
 ```
+
+With Docker:
 
 ```
 docker run --rm -it \
-  --network=bridge \
   --read-only \
   --tmpfs /tmp:rw,exec,nosuid \
   --cap-drop=ALL \
@@ -66,6 +69,30 @@ docker run --rm -it \
   -v "$HOME/.nemo/config.json:/config.json:ro" \
   nemo
 ```
+
+With rootless Podman on Linux:
+
+```
+podman run --rm -it \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --read-only \
+  --tmpfs /tmp:rw,exec,nosuid \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  -v nemo-home:/home/nemo:rw \
+  -v "$PWD/work:/work:rw" \
+  -v "$HOME/.nemo/config.json:/config.json:ro" \
+  nemo
+```
+
+The image pins `nemo` to UID/GID `1000:1000`. Under rootless Podman,
+`--userns=keep-id:uid=1000,gid=1000` maps your host user to `nemo` inside the
+container so `/work` is writable (with files owned by your host user),
+`/config.json` is readable even at mode `0600`, and `/home/nemo` has matching
+ownership. If `nemo-home` was created earlier without `--userns=keep-id`,
+remove it once with `podman volume rm nemo-home` so it is recreated with the
+right ownership. On SELinux-enforcing distributions (such as Fedora or RHEL),
+append `,Z` to the `/work` mount and `,z` to the `/config.json` mount.
 
 `/config.json` is a read-only bind mount of the host config, independent of the
 home volume; it is mounted `:ro` and nothing in the container writes to it.

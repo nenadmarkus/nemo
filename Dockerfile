@@ -1,4 +1,4 @@
-FROM golang:1.27 AS build
+FROM docker.io/library/golang:1.27 AS build
 
 WORKDIR /src
 
@@ -10,7 +10,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -o /nemo ./cmd/nemo
 
 
-FROM buildpack-deps:noble
+FROM docker.io/library/buildpack-deps:noble
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -84,14 +84,24 @@ RUN mkdir -p /tmp/smoke-home \
     && chromium --version \
     && rm -rf /tmp/smoke.html /tmp/smoke-home
 
-RUN useradd --create-home nemo
-COPY --from=build --chown=nemo:nemo /nemo /usr/local/bin/nemo
+# Ubuntu 24.04 ships a default `ubuntu` user at UID/GID 1000; reclaim 1000:1000
+# for `nemo` so the container user has a fixed, predictable ID (matching typical
+# Linux host UIDs under Docker and `--userns=keep-id:uid=1000,gid=1000` under
+# rootless Podman).
+RUN set -eu; \
+    existing_user="$(getent passwd 1000 | cut -d: -f1 || true)"; \
+    if [ -n "$existing_user" ]; then userdel -r "$existing_user"; fi; \
+    existing_group="$(getent group 1000 | cut -d: -f1 || true)"; \
+    if [ -n "$existing_group" ]; then groupdel "$existing_group"; fi; \
+    groupadd --gid 1000 nemo; \
+    useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash nemo
+COPY --from=build /nemo /usr/local/bin/nemo
 
 # set up golang dev: the toolchain is shared and read-only, so its tools go
 # to /usr/local/bin — not $HOME, which is replaced by a writable volume at
 # run time. Build state stays out of /home/nemo too, so a fresh home volume
 # is empty and owned by nemo.
-COPY --from=golang:1.27 /usr/local/go /usr/local/go
+COPY --from=docker.io/library/golang:1.27 /usr/local/go /usr/local/go
 RUN GOBIN=/usr/local/bin GOPATH=/root/go /usr/local/go/bin/go install golang.org/x/tools/gopls@latest \
     && GOBIN=/usr/local/bin GOPATH=/root/go /usr/local/go/bin/go install honnef.co/go/tools/cmd/staticcheck@latest
 
