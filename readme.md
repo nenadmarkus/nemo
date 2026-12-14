@@ -1,6 +1,8 @@
 ```
-go run cmd/nemo/main.go --config "$(cat ~/.nemo/config.json)" --task "read table.png and transform it into markdown"
+go run cmd/nemo/main.go --config "$(cat ~/.nemo/config.json)" --task "read table.png and transform it into markdown" --output table.md
 ```
+
+`--output` (only valid with `--task`) writes only the final assistant answer to a file, without reasoning, tool calls, or intermediate text emitted alongside tool calls; the full streamed trace still prints to stdout.
 
 ## Config
 

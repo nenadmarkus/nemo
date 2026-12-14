@@ -2563,6 +2563,52 @@ func TestSubagentParentRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSessionFinalAnswer(t *testing.T) {
+	var nilSess *Session
+	if got := nilSess.FinalAnswer(); got != "" {
+		t.Errorf("nil session FinalAnswer = %q, want empty", got)
+	}
+
+	if got := NewSession().FinalAnswer(); got != "" {
+		t.Errorf("empty session FinalAnswer = %q, want empty", got)
+	}
+
+	// Only an intermediate assistant message with tool_calls: must not be
+	// mistaken for the final answer.
+	midOnly := &Session{Messages: []map[string]any{
+		{"role": "user", "content": "hi"},
+		{
+			"role":       "assistant",
+			"content":    "Let me check that first.",
+			"tool_calls": []any{map[string]any{"id": "1", "type": "function"}},
+		},
+		{"role": "tool", "tool_call_id": "1", "content": "ok"},
+	}}
+	if got := midOnly.FinalAnswer(); got != "" {
+		t.Errorf("tool-call-only session FinalAnswer = %q, want empty", got)
+	}
+
+	// Normal multi-step turn: intermediate narration alongside tool calls is
+	// skipped and only the closing assistant reply is returned.
+	s := &Session{Messages: append(append([]map[string]any{}, midOnly.Messages...), map[string]any{
+		"role":    "assistant",
+		"content": "Final result.",
+	})}
+	if got := s.FinalAnswer(); got != "Final result." {
+		t.Errorf("FinalAnswer = %q, want %q", got, "Final result.")
+	}
+
+	// A whitespace-only closing message must not fall back to earlier
+	// intermediate narration emitted with tool calls.
+	ws := &Session{Messages: append(append([]map[string]any{}, midOnly.Messages...), map[string]any{
+		"role":    "assistant",
+		"content": "   ",
+	})}
+	if got := ws.FinalAnswer(); got != "   " {
+		t.Errorf("whitespace closing FinalAnswer = %q, want %q", got, "   ")
+	}
+}
+
 func contains(list []string, s string) bool {
 	for _, v := range list {
 		if v == s {

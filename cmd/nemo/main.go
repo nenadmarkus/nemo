@@ -14,7 +14,9 @@
 // non-tty use. Ctrl+C aborts the running turn; "exit" or Ctrl-D quits. With -task <string>
 // nemo runs one shot instead: the string is a path to an instruction file
 // if it exists on disk, otherwise the instruction text itself; a single
-// turn runs and the process exits.
+// turn runs and the process exits. In one-shot mode, -output <path> writes
+// only the final assistant answer (without reasoning or tool calls) to that
+// file once the turn succeeds.
 package main
 
 import (
@@ -280,12 +282,30 @@ func webpImageURL(ctx context.Context, path string) (string, error) {
 		base64.StdEncoding.EncodeToString(out.Bytes()), nil
 }
 
+// writeFinalAnswer writes the closing assistant reply from a one-shot
+// -task run to path, creating parent directories as needed.
+func writeFinalAnswer(path, answer string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("output %s: %w", path, err)
+	}
+	if err := os.WriteFile(path, []byte(answer), 0o644); err != nil {
+		return fmt.Errorf("output %s: %w", path, err)
+	}
+	return nil
+}
+
 func main() {
 	configPath := flag.String("config", "", "path to a JSON config file, or the JSON config text itself")
 	task := flag.String("task", "", "one-shot mode: run a single instruction and exit; "+
 		"<string> is a path to an instruction file if it exists on disk, otherwise the instruction text itself")
+	outputPath := flag.String("output", "", "write only the final assistant answer to this file (requires -task)")
 	plain := flag.Bool("plain", false, "use the plain line-based REPL instead of the TUI")
 	flag.Parse()
+
+	if *outputPath != "" && *task == "" {
+		fmt.Fprintln(os.Stderr, "error: --output requires --task")
+		os.Exit(1)
+	}
 
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
@@ -491,6 +511,12 @@ func main() {
 		}
 		reportUsage(uBefore)
 		fmt.Println()
+		if *outputPath != "" {
+			if err := writeFinalAnswer(*outputPath, s.FinalAnswer()); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				os.Exit(1)
+			}
+		}
 		os.Exit(0)
 	}
 

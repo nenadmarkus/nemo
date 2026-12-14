@@ -2506,9 +2506,9 @@ func NewSubagentTool(sub *Agent) Tool {
 				return "", fmt.Errorf("subagent run: %w", err)
 			}
 
-			// The final reply: the last assistant message carrying
-			// content, not intermediate text streamed beside tool calls.
-			final := strings.TrimSpace(finalAssistantContent(session))
+			// The final reply: the last assistant message without tool calls,
+			// not intermediate text streamed beside tool calls.
+			final := strings.TrimSpace(session.FinalAnswer())
 			if final == "" {
 				return "", errors.New("subagent run: empty final answer")
 			}
@@ -2517,16 +2517,23 @@ func NewSubagentTool(sub *Agent) Tool {
 	}
 }
 
-// finalAssistantContent returns the text of the last assistant message
-// carrying content — the final reply of a finished run. Intermediate
-// assistant messages (text emitted alongside tool calls) are skipped, so
-// only the closing answer is surfaced.
-func finalAssistantContent(s *Session) string {
+// FinalAnswer returns the text of the last assistant message that carries
+// content without tool calls — the closing reply of a finished run.
+// Intermediate assistant messages (text emitted alongside tool calls) are
+// skipped, so only the final answer is surfaced.
+func (s *Session) FinalAnswer() string {
+	if s == nil {
+		return ""
+	}
 	for i := len(s.Messages) - 1; i >= 0; i-- {
-		if s.Messages[i]["role"] != "assistant" {
+		m := s.Messages[i]
+		if m["role"] != "assistant" {
 			continue
 		}
-		if c, ok := s.Messages[i]["content"].(string); ok && strings.TrimSpace(c) != "" {
+		if calls, _ := m["tool_calls"].([]any); len(calls) > 0 {
+			continue
+		}
+		if c, ok := m["content"].(string); ok {
 			return c
 		}
 	}

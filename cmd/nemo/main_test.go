@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"nemo"
@@ -329,5 +331,131 @@ func TestBuildAgentExtra(t *testing.T) {
 	want := map[string]any{"effort": "high"}
 	if !reflect.DeepEqual(gotReasoning, want) {
 		t.Errorf("subagent request reasoning = %#v, want %#v (extra inherited)", gotReasoning, want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// --task / --output CLI flow.
+// ---------------------------------------------------------------------------
+
+// TestTaskOutputFlag pins the one-shot --output / -output CLI flow end to end:
+//   - only the final assistant answer is written (no reasoning, no tool calls,
+//     no intermediate text emitted alongside tool calls)
+//   - the full trace still streams to stdout
+//   - parent directories are created as needed
+//   - --output without --task is refused
+//   - a failed turn never creates the output file
+func TestTaskOutputFlag(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "nemo")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+
+	// Fake upstream: request 1 emits reasoning, intermediate text, and a tool
+	// call; request 2 emits reasoning and the closing answer.
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch turn.Add(1) {
+		case 1:
+			fmt.Fprint(w,
+				`data: {"choices":[{"delta":{"reasoning":"need to inspect workspace"}}]}`+"\n\n"+
+					`data: {"choices":[{"delta":{"content":"Let me check the files first."}}]}`+"\n\n"+
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ls","arguments":"{}"}}]}}]}`+"\n\n"+
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n"+
+					"data: [DONE]\n\n")
+		default:
+			fmt.Fprint(w,
+				`data: {"choices":[{"delta":{"reasoning":"formatting final table"}}]}`+"\n\n"+
+					`data: {"choices":[{"delta":{"content":"| A | B |\n|---|---|\n| 1 | 2 |"}}]}`+"\n\n"+
+					`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
+					"data: [DONE]\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	cfgJSON := fmt.Sprintf(`{"base_url":%q,"model":"m","api_key":"k"}`, srv.URL+"/chat/completions")
+
+	// 1. --task + --output writes only the final answer, creating parent dirs.
+	workDir := t.TempDir()
+	outPath := filepath.Join(workDir, "nested", "answer.md")
+	cmd := exec.Command(bin, "--config", cfgJSON, "--task", "make a table", "--output", outPath)
+	cmd.Dir = workDir
+	stdout, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("nemo failed: %v\nstderr:\n%s", err, exitErr.Stderr)
+		}
+		t.Fatal(err)
+	}
+
+	gotBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read output file: %v", err)
+	}
+	wantAnswer := "| A | B |\n|---|---|\n| 1 | 2 |"
+	if string(gotBytes) != wantAnswer {
+		t.Errorf("output file = %q, want %q", string(gotBytes), wantAnswer)
+	}
+
+	// Stdout still carries the full live trace (reasoning, intermediate text,
+	// tool activity, and final answer).
+	stdoutStr := string(stdout)
+	for _, want := range []string{"[reasoning]", "need to inspect workspace", "Let me check the files first.", "[tool: call_1 ls]", wantAnswer} {
+		if !strings.Contains(stdoutStr, want) {
+			t.Errorf("stdout missing %q:\n%s", want, stdoutStr)
+		}
+	}
+
+	// 2. Single-dash -task and -output follow the exact same flag convention.
+	turn.Store(0)
+	outPath2 := filepath.Join(workDir, "single-dash.md")
+	cmd = exec.Command(bin, "-config", cfgJSON, "-task", "make a table", "-output", outPath2)
+	cmd.Dir = workDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("single-dash flags failed: %v\n%s", err, out)
+	}
+	gotBytes, err = os.ReadFile(outPath2)
+	if err != nil {
+		t.Fatalf("read single-dash output file: %v", err)
+	}
+	if string(gotBytes) != wantAnswer {
+		t.Errorf("single-dash output file = %q, want %q", string(gotBytes), wantAnswer)
+	}
+
+	// 3. --output without --task is rejected up front and writes nothing.
+	missingTaskOut := filepath.Join(workDir, "should-not-exist.md")
+	cmd = exec.Command(bin, "--config", cfgJSON, "--output", missingTaskOut)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("--output without --task succeeded, want non-zero exit\n%s", out)
+	}
+	if !strings.Contains(string(out), "--output requires --task") {
+		t.Errorf("stderr = %q, want error mentioning --output requires --task", string(out))
+	}
+	if _, statErr := os.Stat(missingTaskOut); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("output file should not be created when --task is missing")
+	}
+
+	// 4. Failed turn does not create the output file.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"boom"}}`, http.StatusBadRequest)
+	}))
+	defer failSrv.Close()
+	failCfg := fmt.Sprintf(`{"base_url":%q,"model":"m","api_key":"k"}`, failSrv.URL+"/chat/completions")
+	failOut := filepath.Join(workDir, "failed.md")
+	cmd = exec.Command(bin, "--config", failCfg, "--task", "fail", "--output", failOut)
+	if _, err := cmd.CombinedOutput(); err == nil {
+		t.Fatal("failed upstream returned exit 0, want non-zero")
+	}
+	if _, statErr := os.Stat(failOut); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("output file should not be created on failed turn")
+	}
+
+	// 5. writeFinalAnswer reports an error naming the path when writing fails.
+	if err := writeFinalAnswer(workDir, "x"); err == nil || !strings.Contains(err.Error(), workDir) {
+		t.Errorf("writeFinalAnswer(dir) = %v, want error naming %s", err, workDir)
 	}
 }
