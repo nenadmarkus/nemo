@@ -216,9 +216,9 @@ func TestEditorNewlineKeys(t *testing.T) {
 func TestEditorPasteHandler(t *testing.T) {
 	e := NewEditor(nil)
 	var got string
-	e.SetPasteHandler(func(s string) (string, error) {
+	e.SetPasteHandler(func(s string) (PasteResult, error) {
 		got = s
-		return "[marker]", nil
+		return PasteResult{Text: "[marker]"}, nil
 	})
 	e.Insert("pre")
 	e.Key(Key{Name: KeyPasteStart})
@@ -250,7 +250,10 @@ func TestEditorPasteHandler(t *testing.T) {
 
 func TestEditorPasteTooLarge(t *testing.T) {
 	e := NewEditor(nil)
-	e.SetPasteHandler(func(s string) (string, error) { t.Fatal("handler called for oversized paste"); return s, nil })
+	e.SetPasteHandler(func(s string) (PasteResult, error) {
+		t.Fatal("handler called for oversized paste")
+		return PasteResult{Text: s}, nil
+	})
 	e.Key(Key{Name: KeyPasteStart})
 	for i := 0; i < maxPasteBytes+1; i++ {
 		e.Key(Key{Name: KeyRune, R: 'x'})
@@ -266,7 +269,7 @@ func TestEditorPasteDetails(t *testing.T) {
 	// pastes still display tabs as spaces through Insert.
 	e := NewEditor(nil)
 	var got string
-	e.SetPasteHandler(func(s string) (string, error) { got = s; return s, nil })
+	e.SetPasteHandler(func(s string) (PasteResult, error) { got = s; return PasteResult{Text: s}, nil })
 	e.Key(Key{Name: KeyPasteStart})
 	e.Key(Key{Name: KeyRune, R: 'a'})
 	e.Key(Key{Name: KeyTab})
@@ -300,7 +303,7 @@ func TestEditorPasteDetails(t *testing.T) {
 	e3 := NewEditor(nil)
 	e3.Insert("pre")
 	called := false
-	e3.SetPasteHandler(func(s string) (string, error) { called = true; return s, nil })
+	e3.SetPasteHandler(func(s string) (PasteResult, error) { called = true; return PasteResult{Text: s}, nil })
 	e3.Key(Key{Name: KeyPasteStart})
 	e3.Key(Key{Name: KeyPasteEnd})
 	if called || e3.Text() != "pre" {
@@ -309,7 +312,7 @@ func TestEditorPasteDetails(t *testing.T) {
 
 	// Handler error becomes a visible marker.
 	e4 := NewEditor(nil)
-	e4.SetPasteHandler(func(s string) (string, error) { return "", os.ErrPermission })
+	e4.SetPasteHandler(func(s string) (PasteResult, error) { return PasteResult{}, os.ErrPermission })
 	e4.Key(Key{Name: KeyPasteStart})
 	e4.Key(Key{Name: KeyRune, R: 'x'})
 	e4.Key(Key{Name: KeyPasteEnd})
@@ -322,7 +325,7 @@ func TestEditorPasteBackspace(t *testing.T) {
 	e := NewEditor(nil)
 	e.Insert("pre")
 	var got string
-	e.SetPasteHandler(func(s string) (string, error) { got = s; return "[p]", nil })
+	e.SetPasteHandler(func(s string) (PasteResult, error) { got = s; return PasteResult{Text: "[p]"}, nil })
 	e.Key(Key{Name: KeyPasteStart})
 	e.Key(Key{Name: KeyRune, R: 'a'})
 	e.Key(Key{Name: KeyRune, R: 'b'})
@@ -341,7 +344,7 @@ func TestEditorPasteBackspace(t *testing.T) {
 	// Backspace after overflow must not delete pre-existing editor text.
 	e2 := NewEditor(nil)
 	e2.Insert("keep")
-	e2.SetPasteHandler(func(s string) (string, error) { return s, nil })
+	e2.SetPasteHandler(func(s string) (PasteResult, error) { return PasteResult{Text: s}, nil })
 	e2.Key(Key{Name: KeyPasteStart})
 	for i := 0; i < maxPasteBytes+1; i++ {
 		e2.Key(Key{Name: KeyRune, R: 'x'})
@@ -356,7 +359,10 @@ func TestEditorPasteBackspace(t *testing.T) {
 func TestEditorCancelPaste(t *testing.T) {
 	e := NewEditor(nil)
 	e.Insert("pre")
-	e.SetPasteHandler(func(s string) (string, error) { t.Fatal("handler called after cancel"); return s, nil })
+	e.SetPasteHandler(func(s string) (PasteResult, error) {
+		t.Fatal("handler called after cancel")
+		return PasteResult{Text: s}, nil
+	})
 	e.Key(Key{Name: KeyPasteStart})
 	e.Key(Key{Name: KeyRune, R: 'x'})
 	e.CancelPaste()
@@ -366,5 +372,306 @@ func TestEditorCancelPaste(t *testing.T) {
 	e.Key(Key{Name: KeyRune, R: 'y'})
 	if got := e.Text(); got != "prey" {
 		t.Fatalf("text after cancel = %q, want prey", got)
+	}
+}
+
+// pasteChip simulates a paste handler returning a placeholder.
+func pasteChip(e *Editor, label string) {
+	e.SetPasteHandler(func(s string) (PasteResult, error) {
+		return PasteResult{Placeholder: &Placeholder{ID: 7, Label: label}}, nil
+	})
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: 'x'})
+	e.Key(Key{Name: KeyPasteEnd})
+}
+
+func TestEditorPlaceholderRenderAndAtomicCursor(t *testing.T) {
+	e := NewEditor(nil)
+	e.Insert("a ")
+	pasteChip(e, "[paste #1: 2 lines, 9 B]")
+	e.Insert(" b")
+	if got := e.Text(); got != "a [paste #1: 2 lines, 9 B] b" {
+		t.Fatalf("text = %q", got)
+	}
+	lines, _, _ := e.RenderSpans(80)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %d, want 1", len(lines))
+	}
+	var phText string
+	for _, sp := range lines[0] {
+		if sp.Placeholder {
+			phText += sp.Text
+		}
+	}
+	if phText != "[paste #1: 2 lines, 9 B]" {
+		t.Fatalf("placeholder span = %q", phText)
+	}
+
+	// Cursor is after " b": two plain Lefts reach the chip's right edge,
+	// then one more Left skips the whole chip atomically.
+	e.Key(Key{Name: KeyLeft})
+	e.Key(Key{Name: KeyLeft})
+	if e.cur != 2+len([]rune("[paste #1: 2 lines, 9 B]")) {
+		t.Fatalf("cur at chip right edge = %d", e.cur)
+	}
+	e.Key(Key{Name: KeyLeft})
+	if e.cur != 2 {
+		t.Fatalf("cur after skipping chip = %d, want 2", e.cur)
+	}
+	e.Key(Key{Name: KeyRight})
+	if e.cur != 2+len([]rune("[paste #1: 2 lines, 9 B]")) {
+		t.Fatalf("cur after right skip = %d", e.cur)
+	}
+}
+
+func TestEditorPlaceholderExpandAndSerialize(t *testing.T) {
+	var expanded int
+	var removed int
+	e2 := NewEditor(nil)
+	e2.SetPlaceholderHandlers(
+		func(id int) (string, error) { expanded = id; return "line1\nline2", nil },
+		func(id int) { removed = id },
+	)
+	pasteChip(e2, "[chip]")
+	if _, _, ok := e2.PlaceholderAtCursor(); !ok {
+		t.Fatal("cursor should touch placeholder after paste")
+	}
+	e2.Key(Key{Name: KeyTab})
+	if expanded != 7 || removed != 0 {
+		t.Fatalf("expanded=%d removed=%d", expanded, removed)
+	}
+	if got := e2.Text(); got != "line1\nline2" {
+		t.Fatalf("text after expand = %q", got)
+	}
+	if e2.cur != len([]rune("line1\nline2")) {
+		t.Fatalf("cursor after expand = %d", e2.cur)
+	}
+	if _, _, ok := e2.PlaceholderAtCursor(); ok {
+		t.Fatal("placeholder should be gone after expand")
+	}
+
+	// Serialize replaces atoms.
+	e3 := NewEditor(nil)
+	pasteChip(e3, "[chip]")
+	if got := e3.Serialize(func(id int) string { return "REPLACED" }); got != "REPLACED" {
+		t.Fatalf("serialize = %q", got)
+	}
+}
+
+func TestEditorPlaceholderExpandErrorKeepsAtom(t *testing.T) {
+	e := NewEditor(nil)
+	e.SetPlaceholderHandlers(
+		func(id int) (string, error) { return "", os.ErrNotExist },
+		nil,
+	)
+	pasteChip(e, "[chip]")
+	e.Key(Key{Name: KeyTab})
+	if got := e.Text(); got != "[chip]" {
+		t.Fatalf("text after failed expand = %q", got)
+	}
+	if _, _, ok := e.PlaceholderAtCursor(); !ok {
+		t.Fatal("placeholder should remain after failed expand")
+	}
+}
+
+func TestEditorPlaceholderDeleteAndKill(t *testing.T) {
+	// Backspace at right edge deletes whole placeholder and notifies.
+	e := NewEditor(nil)
+	var removed []int
+	e.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+	pasteChip(e, "[chip]")
+	e.Key(Key{Name: KeyBackspace})
+	if got := e.Text(); got != "" {
+		t.Fatalf("text after backspace = %q", got)
+	}
+	if len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("removed = %v", removed)
+	}
+
+	// Delete at left edge deletes whole placeholder.
+	e2 := NewEditor(nil)
+	removed = nil
+	e2.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+	pasteChip(e2, "[chip]")
+	e2.Key(Key{Name: KeyLeft})
+	e2.Key(Key{Name: KeyDelete})
+	if got := e2.Text(); got != "" {
+		t.Fatalf("text after delete = %q", got)
+	}
+	if len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("removed = %v", removed)
+	}
+
+	// Ctrl+U crossing a placeholder kills the whole atom.
+	e3 := NewEditor(nil)
+	removed = nil
+	e3.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+	pasteChip(e3, "[chip]")
+	e3.Insert("tail")
+	e3.Key(Key{Name: KeyRune, R: 'u', Ctrl: true})
+	if got := e3.Text(); got != "" {
+		t.Fatalf("text after ctrl+u = %q", got)
+	}
+	if len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("removed = %v", removed)
+	}
+
+	// Ctrl+K at the left edge deletes the atom.
+	e4 := NewEditor(nil)
+	removed = nil
+	e4.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+	pasteChip(e4, "[chip]")
+	e4.Insert("tail")
+	e4.Key(Key{Name: KeyRune, R: 'a', Ctrl: true}) // home
+	e4.Key(Key{Name: KeyRune, R: 'k', Ctrl: true})
+	if got := e4.Text(); got != "" {
+		t.Fatalf("text after ctrl+k = %q", got)
+	}
+	if len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("removed = %v", removed)
+	}
+}
+
+func TestEditorPlaceholderAdjacentPrefersLeft(t *testing.T) {
+	e := NewEditor(nil)
+	e.SetPasteHandler(func(s string) (PasteResult, error) {
+		if s == "a" {
+			return PasteResult{Placeholder: &Placeholder{ID: 1, Label: "[a]"}}, nil
+		}
+		return PasteResult{Placeholder: &Placeholder{ID: 2, Label: "[b]"}}, nil
+	})
+	for _, r := range []rune{'a', 'b'} {
+		e.Key(Key{Name: KeyPasteStart})
+		e.Key(Key{Name: KeyRune, R: r})
+		e.Key(Key{Name: KeyPasteEnd})
+	}
+	// Cursor between [a] and [b]; both edges match, left wins.
+	e.Key(Key{Name: KeyLeft}) // skips [b] to the boundary
+	ph, side, ok := e.PlaceholderAtCursor()
+	if !ok || ph.ID != 1 || side != AtPlaceholderEnd {
+		t.Fatalf("at boundary: ph=%+v side=%v ok=%v", ph, side, ok)
+	}
+	// From the boundary, Right skips the right atom.
+	e.Key(Key{Name: KeyRight})
+	if e.cur != len([]rune("[a][b]")) {
+		t.Fatalf("cur after right = %d, want %d", e.cur, len([]rune("[a][b]")))
+	}
+}
+
+func TestEditorHistoryFormattedAndDraftAtoms(t *testing.T) {
+	e := NewEditor(nil)
+	e.SetHistoryFormatter(func(s string) string { return "F:" + s })
+	e.Add("old")
+	e.Insert("draft")
+	pasteChip(e, "[chip]")
+	e.Key(Key{Name: KeyUp})
+	if got := e.Text(); got != "F:old" {
+		t.Fatalf("history text = %q", got)
+	}
+	e.Key(Key{Name: KeyDown})
+	if got := e.Text(); got != "draft[chip]" {
+		t.Fatalf("draft restored = %q", got)
+	}
+	if _, _, ok := e.PlaceholderAtCursor(); !ok {
+		t.Fatal("draft placeholder atom lost")
+	}
+}
+
+func TestEditorPlaceholderWrapAndCursor(t *testing.T) {
+	e := NewEditor(nil)
+	e.Insert("ab")
+	pasteChip(e, "[chip-1234567]") // 14 cells, wraps at width 12 (wrapW 9)
+	lines, row, col := e.RenderSpans(12)
+	if row != 1 || col != 9 {
+		t.Fatalf("cursor = %d,%d, want 1,9", row, col)
+	}
+	var phText string
+	for _, l := range lines {
+		for _, sp := range l {
+			if sp.Placeholder {
+				phText += sp.Text
+			}
+		}
+	}
+	if phText != "[chip-1234567]" {
+		t.Fatalf("placeholder spans = %q", phText)
+	}
+	// Left skips the whole wrapped chip back to the start edge.
+	e.Key(Key{Name: KeyLeft})
+	_, row, col = e.RenderSpans(12)
+	if row != 0 || col != 4 {
+		t.Fatalf("cursor after left = %d,%d, want 0,4", row, col)
+	}
+}
+
+func TestEditorHistoryNormalizesTabs(t *testing.T) {
+	e := NewEditor(nil)
+	e.Add("a\tb")
+	e.Key(Key{Name: KeyUp})
+	if got := e.Text(); got != "a b" {
+		t.Fatalf("recalled history = %q, want tab normalized", got)
+	}
+	lines, _, _ := e.RenderSpans(20)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %d, want 1", len(lines))
+	}
+}
+
+func TestEditorHistoryReleasesTransientPlaceholders(t *testing.T) {
+	var removed []int
+	e := NewEditor(nil)
+	e.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+	e.Add("one")
+	e.Add("two")
+
+	// Paste a chip onto a recalled history line, then move up: the chip
+	// belongs to neither history nor the draft and must be released.
+	e.Key(Key{Name: KeyUp})
+	pasteChip(e, "[chip]")
+	e.Key(Key{Name: KeyUp})
+	if len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("removed after history move = %v, want [7]", removed)
+	}
+
+	// A chip in the live draft survives Up/Down and is released by Reset.
+	removed = nil
+	e.Reset()
+	pasteChip(e, "[draftchip]")
+	e.Key(Key{Name: KeyUp}) // saves draftWithChip
+	e.Reset()
+	if len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("removed after reset = %v, want [7]", removed)
+	}
+}
+
+func TestEditorPlaceholderLabelSanitized(t *testing.T) {
+	e := NewEditor(nil)
+	e.SetPasteHandler(func(s string) (PasteResult, error) {
+		return PasteResult{Placeholder: &Placeholder{ID: 1, Label: "bad\nlabel\tx"}}, nil
+	})
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: 'x'})
+	e.Key(Key{Name: KeyPasteEnd})
+	if got := e.Text(); got != "bad label x" {
+		t.Fatalf("sanitized label = %q", got)
+	}
+	lines, _, _ := e.RenderSpans(80)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %d, want 1", len(lines))
+	}
+
+	e2 := NewEditor(nil)
+	e2.SetPasteHandler(func(s string) (PasteResult, error) {
+		return PasteResult{Placeholder: &Placeholder{ID: 2, Label: ""}}, nil
+	})
+	e2.Key(Key{Name: KeyPasteStart})
+	e2.Key(Key{Name: KeyRune, R: 'x'})
+	e2.Key(Key{Name: KeyPasteEnd})
+	if got := e2.Text(); got != "[paste]" {
+		t.Fatalf("empty label fallback = %q", got)
+	}
+	e2.Key(Key{Name: KeyLeft}) // must still skip atomically
+	if e2.cur != 0 {
+		t.Fatalf("cursor after left = %d, want 0", e2.cur)
 	}
 }

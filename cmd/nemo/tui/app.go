@@ -31,6 +31,7 @@ type ui struct {
 	t       *terminal.Terminal
 	p       *terminal.Painter
 	ed      *terminal.Editor
+	pastes  *pasteStore
 	th      theme
 	keys    chan terminal.Key
 	agentCh chan func()
@@ -75,9 +76,27 @@ func Run(ag *nemo.Agent) (err error) {
 		agentCh: make(chan func(), 256),
 		quit:    make(chan struct{}),
 	}
-	u.ed.SetPasteHandler(pastes.handle)
+	u.initPastes(pastes)
 	u.width, _ = t.Size()
 	return u.loop()
+}
+
+// initPastes wires the paste store into the editor: paste handling,
+// placeholder expand/remove callbacks, and history marker annotation.
+func (u *ui) initPastes(p *pasteStore) {
+	u.pastes = p
+	u.ed.SetPasteHandler(p.handle)
+	u.ed.SetPlaceholderHandlers(
+		func(id int) (string, error) {
+			text, err := p.expand(id)
+			if err != nil {
+				u.systemNotice("cannot expand paste: " + err.Error())
+			}
+			return text, err
+		},
+		p.remove,
+	)
+	u.ed.SetHistoryFormatter(annotateHistory)
 }
 
 func (u *ui) loop() error {
@@ -174,8 +193,11 @@ func (u *ui) onKey(k terminal.Key) {
 		return // type-ahead: editing stays live, submitting waits
 	}
 	if u.ed.Key(k) {
-		text := strings.TrimSpace(u.ed.Text())
-		u.ed.Reset()
+		text, ok := u.takeInput()
+		if !ok {
+			u.dirty = true
+			return
+		}
 		switch {
 		case text == "":
 		case text == "exit" || text == "quit":
@@ -186,6 +208,36 @@ func (u *ui) onKey(k terminal.Key) {
 		}
 	}
 	u.dirty = true
+}
+
+// takeInput serializes the editor (expanding chip pastes inline and
+// materializing file pastes) and resets it for the next prompt; Reset
+// releases the placeholder entries through the remove callback. On a
+// serialization failure it leaves the editor untouched and returns ok=false
+// so the user can retry instead of sending an error string to the model.
+func (u *ui) takeInput() (string, bool) {
+	var serr error
+	raw := u.ed.Serialize(func(id int) string {
+		if serr != nil {
+			return ""
+		}
+		if u.pastes == nil {
+			serr = fmt.Errorf("paste store unavailable")
+			return ""
+		}
+		s, err := u.pastes.prepare(id)
+		if err != nil {
+			serr = err
+			return ""
+		}
+		return s
+	})
+	if serr != nil {
+		u.systemNotice("cannot submit paste: " + serr.Error())
+		return "", false
+	}
+	u.ed.Reset()
+	return strings.TrimSpace(raw), true
 }
 
 // interrupt implements the Ctrl-C semantics ported from the plain REPL:
@@ -392,15 +444,32 @@ func (u *ui) owned() (lines []string, curRow, curCol int) {
 		}
 		lines = append(lines, th.s(th.dim, status))
 	}
-	if pend := u.ed.Pending(); len(pend) > 0 {
+	if ph, side, ok := u.ed.PlaceholderAtCursor(); ok {
+		key := "Backspace"
+		if side == terminal.AtPlaceholderStart {
+			key = "Delete"
+		}
+		lines = append(lines, terminal.WrapStyled(
+			th.s(th.dim, "  "+ph.Label+" Tab expand · "+key+" remove"), w)...)
+	} else if pend := u.ed.Pending(); len(pend) > 0 {
 		shown := pend
 		if len(shown) > 10 {
 			shown = append(append([]string{}, shown[:10]...), fmt.Sprintf("+%d more", len(pend)-10))
 		}
 		lines = append(lines, terminal.WrapStyled(th.s(th.dim, "  "+strings.Join(shown, "   ")), w)...)
 	}
-	edLines, erow, ecol := u.ed.Render(u.width)
+	edSpans, erow, ecol := u.ed.RenderSpans(u.width)
 	base := len(lines)
-	lines = append(lines, edLines...)
+	for _, l := range edSpans {
+		var b strings.Builder
+		for _, sp := range l {
+			if sp.Placeholder {
+				b.WriteString(u.th.s(u.th.accent+u.th.bold, sp.Text))
+			} else {
+				b.WriteString(sp.Text)
+			}
+		}
+		lines = append(lines, b.String())
+	}
 	return lines, base + erow, ecol
 }

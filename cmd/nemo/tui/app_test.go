@@ -115,3 +115,108 @@ func TestOnKeyCtrlCCancelsPaste(t *testing.T) {
 		t.Fatal("second Ctrl+C exited after paste cancel")
 	}
 }
+
+func feedPaste(e *terminal.Editor, text string) {
+	e.Key(terminal.Key{Name: terminal.KeyPasteStart})
+	for _, r := range text {
+		if r == '\n' {
+			e.Key(terminal.Key{Name: terminal.KeyEnter})
+		} else {
+			e.Key(terminal.Key{Name: terminal.KeyRune, R: r})
+		}
+	}
+	e.Key(terminal.Key{Name: terminal.KeyPasteEnd})
+}
+
+func TestTakeInputChipPasteInline(t *testing.T) {
+	u, _ := testUI()
+	u.ed = terminal.NewEditor(nil)
+	p := &pasteStore{}
+	defer p.close()
+	u.initPastes(p)
+
+	text := strings.Repeat("line\n", pasteMaxLines) + "last"
+	feedPaste(u.ed, text)
+	if got := u.ed.Text(); !strings.Contains(got, "[paste #1:") {
+		t.Fatalf("editor text = %q, want chip", got)
+	}
+	got, ok := u.takeInput()
+	if !ok || got != text {
+		t.Fatalf("submitted = %q, ok=%v, want full inline text", got, ok)
+	}
+	if len(p.entries) != 0 || p.dir != "" {
+		t.Fatalf("chip submit left state: entries=%d dir=%q", len(p.entries), p.dir)
+	}
+}
+
+func TestTakeInputFilePasteMaterializes(t *testing.T) {
+	u, _ := testUI()
+	u.ed = terminal.NewEditor(nil)
+	p := &pasteStore{}
+	defer p.close()
+	u.initPastes(p)
+
+	text := strings.Repeat("line\n", pasteChipLines+1)
+	feedPaste(u.ed, text)
+	if got := u.ed.Text(); !strings.Contains(got, "→ file") {
+		t.Fatalf("editor text = %q, want file chip", got)
+	}
+	if p.dir != "" {
+		t.Fatal("file paste wrote before submit")
+	}
+	out, ok := u.takeInput()
+	if !ok || !strings.Contains(out, "pasted text saved to ") || !strings.Contains(out, "read it with the read tool") {
+		t.Fatalf("submitted marker = %q, ok=%v", out, ok)
+	}
+	if p.dir == "" {
+		t.Fatal("file paste did not create temp dir on submit")
+	}
+	if len(p.entries) != 0 {
+		t.Fatalf("entries after submit = %d", len(p.entries))
+	}
+}
+
+func TestOwnedShowsPlaceholderHintSides(t *testing.T) {
+	u, _ := testUI()
+	u.ed = terminal.NewEditor(nil)
+	p := &pasteStore{}
+	defer p.close()
+	u.initPastes(p)
+
+	text := strings.Repeat("line\n", pasteMaxLines) + "last"
+	feedPaste(u.ed, text)
+	lines, _, _ := u.owned()
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "Tab expand · Backspace remove") {
+		t.Fatalf("right-edge hint missing in %q", joined)
+	}
+	u.ed.Key(terminal.Key{Name: terminal.KeyLeft}) // skip chip to left edge
+	lines, _, _ = u.owned()
+	joined = strings.Join(lines, "\n")
+	if !strings.Contains(joined, "Tab expand · Delete remove") {
+		t.Fatalf("left-edge hint missing in %q", joined)
+	}
+}
+
+func TestTakeInputAbortsOnSerializeError(t *testing.T) {
+	u, buf := testUI()
+	u.ed = terminal.NewEditor(nil)
+	p := &pasteStore{}
+	defer p.close()
+	u.initPastes(p)
+
+	text := strings.Repeat("line\n", pasteMaxLines) + "last"
+	feedPaste(u.ed, text)
+	before := u.ed.Text()
+	delete(p.entries, 1) // simulate missing store entry / serialization failure
+	got, ok := u.takeInput()
+	if ok || got != "" {
+		t.Fatalf("takeInput = %q, ok=%v, want failure", got, ok)
+	}
+	if after := u.ed.Text(); after != before {
+		t.Fatalf("editor changed on failed submit: %q -> %q", before, after)
+	}
+	if !strings.Contains(buf.String(), "cannot submit paste") {
+		t.Fatalf("notice missing: %q", buf.String())
+	}
+}

@@ -8,6 +8,7 @@ package terminal
 
 import (
 	"strconv"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -18,33 +19,90 @@ const (
 	maxPasteBytes = 1 << 20 // pastes over this are dropped instead of buffered
 )
 
+// Placeholder is an atomic chip embedded in the editor buffer. ID is opaque
+// to the editor; the app resolves it for expansion and deletion. Label must
+// not contain newlines (line math assumes atoms stay on one logical line).
+type Placeholder struct {
+	ID    int
+	Label string
+}
+
+// PasteResult is what a paste handler returns: either inline Text or a
+// Placeholder inserted at the cursor.
+type PasteResult struct {
+	Text        string
+	Placeholder *Placeholder
+}
+
+// Span is one run of rendered editor text; Placeholder marks chip runs so
+// the app can style them.
+type Span struct {
+	Text        string
+	Placeholder bool
+}
+
+// Line is one rendered visual line as styled spans.
+type Line []Span
+
+// PlaceholderSide says which edge of a placeholder the cursor sits on.
+type PlaceholderSide int
+
+const (
+	AtPlaceholderStart PlaceholderSide = iota
+	AtPlaceholderEnd
+)
+
+// atom is a Placeholder occupying buf[start:end].
+type atom struct {
+	start, end int
+	ph         Placeholder
+}
+
 // Editor is one editable prompt.
 type Editor struct {
-	buf           []rune
-	cur           int // rune index
-	history       []string
-	hIdx          int // len(history) = live draft
-	draft         string
-	paste         bool
-	pasteBuf      []rune
-	pasteBytes    int
-	pasteOverflow bool
-	pasteHandler  func(string) (string, error)
-	pending       []string // full candidate names for cycling + the ghost line
-	tokStart      int      // rune index where the candidates' token starts
-	pendIdx       int      // candidate chosen by cycling (-1 = lcp only)
-	completer     Completer
+	buf               []rune
+	cur               int // rune index
+	atoms             []atom
+	history           []string
+	hIdx              int // len(history) = live draft
+	draft             string
+	draftAtoms        []atom
+	paste             bool
+	pasteBuf          []rune
+	pasteBytes        int
+	pasteOverflow     bool
+	pasteHandler      func(string) (PasteResult, error)
+	expandPlaceholder func(int) (string, error)
+	removePlaceholder func(int)
+	historyFormat     func(string) string
+	pending           []string // full candidate names for cycling + the ghost line
+	tokStart          int      // rune index where the candidates' token starts
+	pendIdx           int      // candidate chosen by cycling (-1 = lcp only)
+	completer         Completer
 }
 
 // NewEditor builds an editor around a completer (nil disables Tab).
 func NewEditor(c Completer) *Editor { return &Editor{completer: c} }
 
 // SetPasteHandler installs the callback that receives a completed bracketed
-// paste. Returning text unchanged keeps the default inline insertion; the
-// callback may instead save the paste and return a marker. A returned error
-// is shown in the editor as a dropped-paste marker.
-func (e *Editor) SetPasteHandler(f func(string) (string, error)) {
+// paste. It returns either inline text or a placeholder inserted at the
+// cursor. A returned error is shown as a dropped-paste marker.
+func (e *Editor) SetPasteHandler(f func(string) (PasteResult, error)) {
 	e.pasteHandler = f
+}
+
+// SetPlaceholderHandlers installs the callbacks for expanding a placeholder
+// (Tab) and for removing one (Backspace/Delete/line kills). expand returns
+// the replacement text; on error the placeholder is left intact.
+func (e *Editor) SetPlaceholderHandlers(expand func(int) (string, error), remove func(int)) {
+	e.expandPlaceholder = expand
+	e.removePlaceholder = remove
+}
+
+// SetHistoryFormatter transforms recalled history lines before they enter
+// the buffer (used to annotate markers whose files are gone).
+func (e *Editor) SetHistoryFormatter(f func(string) string) {
+	e.historyFormat = f
 }
 
 // Pasting reports whether a bracketed paste is in progress.
@@ -60,9 +118,10 @@ func (e *Editor) CancelPaste() {
 	e.pasteOverflow = false
 }
 
-// Insert inserts s at the cursor; tabs become spaces, control runes other
-// than newline are dropped.
-func (e *Editor) Insert(s string) {
+// normalizeRunes converts tabs to spaces and drops control runes other than
+// newline, matching what the editor can display and lay out.
+func normalizeRunes(s string) []rune {
+	out := make([]rune, 0, len(s))
 	for _, r := range s {
 		switch {
 		case r == '\t':
@@ -70,15 +129,244 @@ func (e *Editor) Insert(s string) {
 		case r != '\n' && r < ' ':
 			continue
 		}
-		e.insertRune(r)
+		out = append(out, r)
 	}
+	return out
+}
+
+// Insert inserts s at the cursor; tabs become spaces, control runes other
+// than newline are dropped.
+func (e *Editor) Insert(s string) {
+	e.cur = e.insertNormalizedAt(e.cur, s)
+}
+
+// insertNormalizedAt inserts normalized s at pos and returns the end pos.
+func (e *Editor) insertNormalizedAt(pos int, s string) int {
+	rs := normalizeRunes(s)
+	e.insertRunesAt(pos, rs)
+	return pos + len(rs)
+}
+
+// insertRunesAt splices raw runes at pos without normalization, shifting
+// placeholders that start at or after pos.
+func (e *Editor) insertRunesAt(pos int, rs []rune) {
+	n := len(rs)
+	if n == 0 {
+		return
+	}
+	for i := range e.atoms {
+		if e.atoms[i].start >= pos {
+			e.atoms[i].start += n
+			e.atoms[i].end += n
+		}
+	}
+	e.buf = append(e.buf, make([]rune, n)...)
+	copy(e.buf[pos+n:], e.buf[pos:])
+	copy(e.buf[pos:], rs)
 }
 
 func (e *Editor) insertRune(r rune) {
-	e.buf = append(e.buf, 0)
-	copy(e.buf[e.cur+1:], e.buf[e.cur:])
-	e.buf[e.cur] = r
+	e.insertRunesAt(e.cur, []rune{r})
 	e.cur++
+}
+
+// sanitizeLabel keeps a placeholder label single-line and non-empty so it
+// can never break the atom/line invariants.
+func sanitizeLabel(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			r = ' '
+		case r < ' ':
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if b.Len() == 0 {
+		return "[paste]"
+	}
+	return b.String()
+}
+
+// insertPlaceholder inserts ph's label at the cursor as an atom.
+func (e *Editor) insertPlaceholder(ph Placeholder) {
+	ph.Label = sanitizeLabel(ph.Label)
+	rs := []rune(ph.Label)
+	start := e.cur
+	e.insertRunesAt(start, rs)
+	a := atom{start: start, end: start + len(rs), ph: ph}
+	e.atoms = append(e.atoms, a)
+	sortAtoms(e.atoms)
+	e.cur = start + len(rs)
+}
+
+func sortAtoms(atoms []atom) {
+	for i := 1; i < len(atoms); i++ {
+		for j := i; j > 0 && atoms[j].start < atoms[j-1].start; j-- {
+			atoms[j], atoms[j-1] = atoms[j-1], atoms[j]
+		}
+	}
+}
+
+func (e *Editor) atomContaining(pos int) *atom {
+	for i := range e.atoms {
+		if e.atoms[i].start <= pos && pos < e.atoms[i].end {
+			return &e.atoms[i]
+		}
+	}
+	return nil
+}
+
+// atomEndingAt returns the placeholder whose right edge is at pos.
+func (e *Editor) atomEndingAt(pos int) (atom, bool) {
+	for _, a := range e.atoms {
+		if a.end == pos {
+			return a, true
+		}
+	}
+	return atom{}, false
+}
+
+// atomStartingAt returns the placeholder whose left edge is at pos.
+func (e *Editor) atomStartingAt(pos int) (atom, bool) {
+	for _, a := range e.atoms {
+		if a.start == pos {
+			return a, true
+		}
+	}
+	return atom{}, false
+}
+
+// atomAtEdge returns the placeholder touching the cursor, preferring the
+// left one when two are adjacent.
+func (e *Editor) atomAtEdge() (atom, bool) {
+	if a, ok := e.atomEndingAt(e.cur); ok {
+		return a, true
+	}
+	return e.atomStartingAt(e.cur)
+}
+
+// snapOut moves pos out of any atom it landed inside (closest edge).
+func (e *Editor) snapOut(pos int) int {
+	if a := e.atomContaining(pos); a != nil {
+		if pos-a.start <= a.end-pos {
+			return a.start
+		}
+		return a.end
+	}
+	return pos
+}
+
+// PlaceholderAtCursor reports the placeholder touching the cursor, preferring
+// the left one between two adjacent placeholders.
+func (e *Editor) PlaceholderAtCursor() (Placeholder, PlaceholderSide, bool) {
+	for _, a := range e.atoms {
+		if a.end == e.cur {
+			return a.ph, AtPlaceholderEnd, true
+		}
+	}
+	for _, a := range e.atoms {
+		if a.start == e.cur {
+			return a.ph, AtPlaceholderStart, true
+		}
+	}
+	return Placeholder{}, 0, false
+}
+
+// deleteRange removes buf[start:end], expanding to whole placeholders that
+// overlap the range. With notify, each removed placeholder's callback runs.
+func (e *Editor) deleteRange(start, end int, notify bool) {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(e.buf) {
+		end = len(e.buf)
+	}
+	if start >= end {
+		return
+	}
+	// Grow to cover any atom touched by the range.
+	for {
+		grew := false
+		for _, a := range e.atoms {
+			if a.start < end && a.end > start {
+				if a.start < start {
+					start = a.start
+					grew = true
+				}
+				if a.end > end {
+					end = a.end
+					grew = true
+				}
+			}
+		}
+		if !grew {
+			break
+		}
+	}
+	n := end - start
+	var removed []int
+	kept := e.atoms[:0]
+	for _, a := range e.atoms {
+		if a.start >= start && a.end <= end {
+			removed = append(removed, a.ph.ID)
+			continue
+		}
+		if a.start >= end {
+			a.start -= n
+			a.end -= n
+		}
+		kept = append(kept, a)
+	}
+	e.atoms = kept
+	e.buf = append(e.buf[:start], e.buf[end:]...)
+	if notify {
+		for _, id := range removed {
+			if e.removePlaceholder != nil {
+				e.removePlaceholder(id)
+			}
+		}
+	}
+}
+
+// expandAt replaces the placeholder atom with text at the cursor.
+func (e *Editor) expandAt(a atom) {
+	if e.expandPlaceholder == nil {
+		return
+	}
+	text, err := e.expandPlaceholder(a.ph.ID)
+	if err != nil {
+		return
+	}
+	start, end := a.start, a.end
+	// Drop the atom without notifying removal: expand already consumed it.
+	e.deleteRange(start, end, false)
+	e.cur = e.insertNormalizedAt(start, text)
+}
+
+// removeAtomAt deletes atom a and notifies the app.
+func (e *Editor) removeAtomAt(a atom) {
+	start := a.start
+	e.deleteRange(a.start, a.end, true)
+	e.cur = start
+}
+
+// Serialize renders the buffer for submission, replacing each placeholder
+// with replace(id).
+func (e *Editor) Serialize(replace func(id int) string) string {
+	if len(e.atoms) == 0 {
+		return string(e.buf)
+	}
+	var b strings.Builder
+	pos := 0
+	for _, a := range e.atoms {
+		b.WriteString(string(e.buf[pos:a.start]))
+		b.WriteString(replace(a.ph.ID))
+		pos = a.end
+	}
+	b.WriteString(string(e.buf[pos:]))
+	return b.String()
 }
 
 func (e *Editor) appendPaste(r rune) {
@@ -115,12 +403,16 @@ func (e *Editor) finishPaste() {
 		e.Insert(text)
 		return
 	}
-	out, err := e.pasteHandler(text)
+	res, err := e.pasteHandler(text)
 	if err != nil {
 		e.Insert("[paste not saved: " + err.Error() + "]")
 		return
 	}
-	e.Insert(out)
+	if res.Placeholder != nil {
+		e.insertPlaceholder(*res.Placeholder)
+		return
+	}
+	e.Insert(res.Text)
 }
 
 // Text returns the whole buffer.
@@ -136,12 +428,29 @@ func (e *Editor) Empty() bool {
 	return true
 }
 
-// Reset clears the buffer after a submit and drops the ghost list.
+// Reset clears the buffer after a submit and drops the ghost list. It always
+// releases current atoms and any saved history-draft atoms via the remove
+// callback; callers should serialize the buffer first so pastes materialize.
 func (e *Editor) Reset() {
+	e.notifyAtoms(e.atoms)
+	e.notifyAtoms(e.draftAtoms)
 	e.buf = nil
 	e.cur = 0
+	e.atoms = nil
+	e.draft = ""
+	e.draftAtoms = nil
 	e.pending = nil
 	e.hIdx = len(e.history)
+}
+
+// notifyAtoms tells the app to release every placeholder in atoms.
+func (e *Editor) notifyAtoms(atoms []atom) {
+	if e.removePlaceholder == nil {
+		return
+	}
+	for _, a := range atoms {
+		e.removePlaceholder(a.ph.ID)
+	}
 }
 
 // Add records a submitted line in history (consecutive dedupe, capped).
@@ -172,7 +481,7 @@ func (e *Editor) Pending() []string {
 }
 
 // Key applies one keypress, returning true when the buffer should be
-// submitted (the caller reads Text, then calls Reset).
+// submitted (the caller reads Serialize, then calls Reset).
 func (e *Editor) Key(k Key) bool {
 	if k.Name != KeyTab {
 		e.pending = nil
@@ -213,22 +522,32 @@ func (e *Editor) Key(k Key) bool {
 	case KeyShiftEnter:
 		e.insertRune('\n')
 	case KeyTab:
-		e.complete()
+		if a, ok := e.atomAtEdge(); ok {
+			e.expandAt(a)
+		} else {
+			e.complete()
+		}
 	case KeyBackspace:
 		e.backspace()
 	case KeyDelete:
-		if e.cur < len(e.buf) {
-			e.buf = append(e.buf[:e.cur], e.buf[e.cur+1:]...)
+		if a, ok := e.atomStartingAt(e.cur); ok {
+			e.removeAtomAt(a)
+		} else {
+			e.deleteRange(e.cur, e.cur+1, true)
 		}
 	case KeyLeft:
 		if k.Ctrl || k.Alt { // Ctrl/Option+←: word motion
 			e.wordBack()
+		} else if a, ok := e.atomEndingAt(e.cur); ok {
+			e.cur = a.start
 		} else if e.cur > 0 {
 			e.cur--
 		}
 	case KeyRight:
 		if k.Ctrl || k.Alt {
 			e.wordFwd()
+		} else if a, ok := e.atomStartingAt(e.cur); ok {
+			e.cur = a.end
 		} else if e.cur < len(e.buf) {
 			e.cur++
 		}
@@ -258,18 +577,20 @@ func (e *Editor) Key(k Key) bool {
 				e.backspace()
 			case 'k':
 				le := e.lineEnd()
-				e.buf = append(e.buf[:e.cur], e.buf[le:]...)
+				e.deleteRange(e.cur, le, true)
 			case 'u':
 				ls := e.lineStart()
-				e.buf = append(e.buf[:ls], e.buf[e.cur:]...)
+				e.deleteRange(ls, e.cur, true)
 				e.cur = ls
 			case 'w':
 				prev := e.cur
 				e.wordBack()
-				e.buf = append(e.buf[:e.cur], e.buf[prev:]...)
+				e.deleteRange(e.cur, prev, true)
 			case 'd':
-				if e.cur < len(e.buf) {
-					e.buf = append(e.buf[:e.cur], e.buf[e.cur+1:]...)
+				if a, ok := e.atomStartingAt(e.cur); ok {
+					e.removeAtomAt(a)
+				} else {
+					e.deleteRange(e.cur, e.cur+1, true)
 				}
 			}
 		} else if k.Alt && k.R == 'b' {
@@ -285,11 +606,26 @@ func (e *Editor) Key(k Key) bool {
 	return false
 }
 
-// Render lays the editor out for a width-wide screen: "› " prompts the
-// first line, continuations indent two spaces, long lines wrap. It
-// returns the display lines and the cursor position (row within lines,
-// column in cells).
+// Render lays the editor out for a width-wide screen and returns plain
+// display lines (chips rendered as their labels).
 func (e *Editor) Render(width int) (lines []string, curRow, curCol int) {
+	spans, curRow, curCol := e.RenderSpans(width)
+	lines = make([]string, len(spans))
+	for i, l := range spans {
+		var b strings.Builder
+		for _, sp := range l {
+			b.WriteString(sp.Text)
+		}
+		lines[i] = b.String()
+	}
+	return lines, curRow, curCol
+}
+
+// RenderSpans lays the editor out for a width-wide screen: "› " prompts the
+// first line, continuations indent two spaces, long lines wrap. Returns
+// styled-by-kind spans per visual line and the cursor position (row within
+// lines, column in cells).
+func (e *Editor) RenderSpans(width int) (lines []Line, curRow, curCol int) {
 	if width < 8 {
 		width = 8
 	}
@@ -298,19 +634,60 @@ func (e *Editor) Render(width int) (lines []string, curRow, curCol int) {
 	if wrapW < 4 {
 		wrapW = 4
 	}
-	curLogical, curOff := e.pos()
-	for li, l := range splitRunes(e.buf) {
-		segs, cseg, ccell := wrapTrack(string(l), wrapW, curOff, li == curLogical)
-		for _, s := range segs {
-			p := "  "
-			if len(lines) == 0 {
-				p = "› "
+	track := true
+	var raw []Line
+	// Logical lines split on newlines; each is wrapped independently.
+	for ls := 0; ls <= len(e.buf); {
+		le := ls
+		for le < len(e.buf) && e.buf[le] != '\n' {
+			le++
+		}
+		var cur Line
+		cells := 0
+		appendText := func(text string, ph bool) {
+			if n := len(cur); n > 0 && cur[n-1].Placeholder == ph {
+				cur[n-1].Text += text
+				return
 			}
-			lines = append(lines, p+s)
+			cur = append(cur, Span{Text: text, Placeholder: ph})
 		}
-		if li == curLogical {
-			curRow, curCol = len(lines)-len(segs)+cseg, pfxW+ccell
+		gi := ls
+		for rest := string(e.buf[ls:le]); rest != ""; {
+			c, w, r := Next(rest)
+			rc := utf8.RuneCountInString(c)
+			if w > 0 && cells+w > wrapW {
+				raw = append(raw, cur)
+				cur = nil
+				cells = 0
+			}
+			if track && gi >= e.cur {
+				curRow = len(raw)
+				curCol = pfxW + cells
+				track = false
+			}
+			appendText(c, e.atomContaining(gi) != nil)
+			cells += w
+			gi += rc
+			rest = r
 		}
+		if track && e.cur >= ls && e.cur <= le {
+			curRow = len(raw)
+			curCol = pfxW + cells
+			track = false
+		}
+		raw = append(raw, cur)
+		if le == len(e.buf) {
+			break
+		}
+		ls = le + 1
+	}
+	// Prefixes: "› " on the first line, two spaces elsewhere.
+	for i, l := range raw {
+		p := "  "
+		if i == 0 {
+			p = "› "
+		}
+		lines = append(lines, append(Line{{Text: p}}, l...))
 	}
 	// Window to a bounded number of lines around the cursor.
 	if n := len(lines); n > editorWindow {
@@ -321,9 +698,9 @@ func (e *Editor) Render(width int) (lines []string, curRow, curCol int) {
 		if start > n-editorWindow {
 			start = n - editorWindow
 		}
-		lines = append(lines[:0:0], lines[start:start+editorWindow]...)
+		lines = append([]Line(nil), lines[start:start+editorWindow]...)
 		if start > 0 {
-			lines = append([]string{"… +" + strconv.Itoa(start) + " lines above"}, lines...)
+			lines = append([]Line{{{Text: "… +" + strconv.Itoa(start) + " lines above"}}}, lines...)
 			curRow -= start - 1
 		}
 	}
@@ -331,33 +708,6 @@ func (e *Editor) Render(width int) (lines []string, curRow, curCol int) {
 		curRow = 0
 	}
 	return lines, curRow, curCol
-}
-
-// wrapTrack wraps text to width cells per line, tracking where rune index
-// cur lands (segment index and cell column) when track is set.
-func wrapTrack(text string, width, cur int, track bool) (segs []string, seg, cell int) {
-	var line []byte
-	cells, runes := 0, 0
-	for rest := text; rest != ""; {
-		c, w, r := Next(rest)
-		if w > 0 && cells+w > width {
-			segs = append(segs, string(line))
-			line = line[:0]
-			cells = 0
-		}
-		if track && runes >= cur {
-			seg, cell = len(segs), cells
-			track = false
-		}
-		line = append(line, c...)
-		cells += w
-		runes += utf8.RuneCountInString(c)
-		rest = r
-	}
-	if track { // cursor at the very end
-		seg, cell = len(segs), cells
-	}
-	return append(segs, string(line)), seg, cell
 }
 
 // complete runs Tab completion for the token left of the cursor. The
@@ -377,6 +727,9 @@ func (e *Editor) complete() {
 	for tokStart > 0 {
 		if r := e.buf[tokStart-1]; r == ' ' || r == '\t' || r == '\n' {
 			break
+		}
+		if e.atomContaining(tokStart-1) != nil {
+			break // do not complete across placeholder labels
 		}
 		tokStart--
 	}
@@ -403,8 +756,9 @@ func (e *Editor) complete() {
 // replaceToken replaces the buffer range [start, cur) with s.
 func (e *Editor) replaceToken(start int, s string) {
 	rs := []rune(s)
-	tail := append([]rune{}, e.buf[e.cur:]...)
-	e.buf = append(e.buf[:start], append(rs, tail...)...)
+	e.deleteRange(start, e.cur, true)
+	e.cur = start
+	e.insertRunesAt(start, rs)
 	e.cur = start + len(rs)
 }
 
@@ -458,9 +812,13 @@ func (e *Editor) lineEnd() int {
 }
 
 func (e *Editor) backspace() {
+	if a, ok := e.atomEndingAt(e.cur); ok {
+		e.removeAtomAt(a)
+		return
+	}
 	if e.cur > 0 {
 		e.cur--
-		e.buf = append(e.buf[:e.cur], e.buf[e.cur+1:]...)
+		e.deleteRange(e.cur, e.cur+1, true)
 	}
 }
 
@@ -471,6 +829,10 @@ func (e *Editor) wordBack() {
 	for e.cur > 0 && !unicode.IsSpace(e.buf[e.cur-1]) {
 		e.cur--
 	}
+	// Never land inside a placeholder: back up to its start edge.
+	if a := e.atomContaining(e.cur); a != nil {
+		e.cur = a.start
+	}
 }
 
 func (e *Editor) wordFwd() {
@@ -479,6 +841,10 @@ func (e *Editor) wordFwd() {
 	}
 	for e.cur < len(e.buf) && !unicode.IsSpace(e.buf[e.cur]) {
 		e.cur++
+	}
+	// Never land inside a placeholder: go to its end edge.
+	if a := e.atomContaining(e.cur); a != nil {
+		e.cur = a.end
 	}
 }
 
@@ -500,9 +866,9 @@ func (e *Editor) up() {
 		}
 	}
 	if cur := prevStart + col; cur < ls {
-		e.cur = cur
+		e.cur = e.snapOut(cur)
 	} else {
-		e.cur = ls - 1
+		e.cur = e.snapOut(ls - 1)
 	}
 }
 
@@ -524,9 +890,9 @@ func (e *Editor) down() {
 		}
 	}
 	if cur := nextStart + col; cur < nextEnd {
-		e.cur = cur
+		e.cur = e.snapOut(cur)
 	} else {
-		e.cur = nextEnd
+		e.cur = e.snapOut(nextEnd)
 	}
 }
 
@@ -534,33 +900,40 @@ func (e *Editor) histUp() {
 	if e.hIdx > 0 {
 		if e.hIdx >= len(e.history) {
 			e.draft = string(e.buf)
+			e.draftAtoms = append([]atom(nil), e.atoms...)
+		} else {
+			// Leaving a recalled history line: transient placeholders pasted
+			// onto it are not stored anywhere, so release them.
+			e.notifyAtoms(e.atoms)
 		}
 		e.hIdx--
-		e.buf = []rune(e.history[e.hIdx])
-		e.cur = len(e.buf)
+		e.loadHistory(e.history[e.hIdx])
 	}
 }
 
 func (e *Editor) histDown() {
 	if e.hIdx < len(e.history) {
+		// Current line (history or live draft) atoms are replaced below; any
+		// that are not the saved draft must be released.
+		e.notifyAtoms(e.atoms)
 		e.hIdx++
 		if e.hIdx == len(e.history) {
 			e.buf = []rune(e.draft)
+			e.atoms = append([]atom(nil), e.draftAtoms...)
+			e.draft = ""
+			e.draftAtoms = nil
+			e.cur = len(e.buf)
 		} else {
-			e.buf = []rune(e.history[e.hIdx])
+			e.loadHistory(e.history[e.hIdx])
 		}
-		e.cur = len(e.buf)
 	}
 }
 
-func splitRunes(buf []rune) [][]rune {
-	var out [][]rune
-	start := 0
-	for i, r := range buf {
-		if r == '\n' {
-			out = append(out, buf[start:i])
-			start = i + 1
-		}
+func (e *Editor) loadHistory(s string) {
+	if e.historyFormat != nil {
+		s = e.historyFormat(s)
 	}
-	return append(out, buf[start:])
+	e.buf = normalizeRunes(s)
+	e.atoms = nil
+	e.cur = len(e.buf)
 }
