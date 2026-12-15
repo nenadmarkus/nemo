@@ -1,6 +1,10 @@
 package terminal
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
 type fakeCompleter struct{ cands []string }
 
@@ -206,5 +210,161 @@ func TestEditorNewlineKeys(t *testing.T) {
 	}
 	if !e.Key(Key{Name: KeyEnter}) {
 		t.Fatal("plain enter must submit")
+	}
+}
+
+func TestEditorPasteHandler(t *testing.T) {
+	e := NewEditor(nil)
+	var got string
+	e.SetPasteHandler(func(s string) (string, error) {
+		got = s
+		return "[marker]", nil
+	})
+	e.Insert("pre")
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: 'a'})
+	e.Key(Key{Name: KeyEnter})
+	e.Key(Key{Name: KeyTab})
+	e.Key(Key{Name: KeyRune, R: 'b'})
+	// Nothing is inserted until the paste ends.
+	if e.Text() != "pre" {
+		t.Fatalf("text during paste = %q, want pre", e.Text())
+	}
+	e.Key(Key{Name: KeyPasteEnd})
+	if got != "a\n\tb" {
+		t.Fatalf("handler got %q, want %q", got, "a\n\tb")
+	}
+	if e.Text() != "pre[marker]" {
+		t.Fatalf("text = %q, want pre[marker]", e.Text())
+	}
+
+	// No handler: content is inserted inline as before.
+	e2 := NewEditor(nil)
+	e2.Key(Key{Name: KeyPasteStart})
+	e2.Key(Key{Name: KeyRune, R: 'x'})
+	e2.Key(Key{Name: KeyPasteEnd})
+	if e2.Text() != "x" {
+		t.Fatalf("inline paste = %q, want x", e2.Text())
+	}
+}
+
+func TestEditorPasteTooLarge(t *testing.T) {
+	e := NewEditor(nil)
+	e.SetPasteHandler(func(s string) (string, error) { t.Fatal("handler called for oversized paste"); return s, nil })
+	e.Key(Key{Name: KeyPasteStart})
+	for i := 0; i < maxPasteBytes+1; i++ {
+		e.Key(Key{Name: KeyRune, R: 'x'})
+	}
+	e.Key(Key{Name: KeyPasteEnd})
+	if got := e.Text(); got != "[paste too large; dropped]" {
+		t.Fatalf("text = %q", got)
+	}
+}
+
+func TestEditorPasteDetails(t *testing.T) {
+	// Tabs reach the handler verbatim so saved files keep them; inline
+	// pastes still display tabs as spaces through Insert.
+	e := NewEditor(nil)
+	var got string
+	e.SetPasteHandler(func(s string) (string, error) { got = s; return s, nil })
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: 'a'})
+	e.Key(Key{Name: KeyTab})
+	e.Key(Key{Name: KeyRune, R: '\t'})
+	e.Key(Key{Name: KeyRune, R: 'b'})
+	e.Key(Key{Name: KeyRune, R: 'c', Ctrl: true}) // 0x03 -> Ctrl+c: drop
+	e.Key(Key{Name: KeyRune, R: 'x', Alt: true})  // ESC x: drop
+	if !e.Pasting() {
+		t.Fatal("Pasting() = false during paste")
+	}
+	e.Key(Key{Name: KeyPasteEnd})
+	if e.Pasting() {
+		t.Fatal("Pasting() = true after paste")
+	}
+	if got != "a\t\tb" {
+		t.Fatalf("handler got %q, want %q", got, "a\t\tb")
+	}
+	if want := "a  b"; e.Text() != want {
+		t.Fatalf("inline text = %q, want %q", e.Text(), want)
+	}
+
+	e2 := NewEditor(nil)
+	e2.Key(Key{Name: KeyPasteStart})
+	e2.Key(Key{Name: KeyTab})
+	e2.Key(Key{Name: KeyPasteEnd})
+	if e2.Text() != " " {
+		t.Fatalf("inline tab = %q, want space", e2.Text())
+	}
+
+	// Empty paste: handler is not called and buffer is untouched.
+	e3 := NewEditor(nil)
+	e3.Insert("pre")
+	called := false
+	e3.SetPasteHandler(func(s string) (string, error) { called = true; return s, nil })
+	e3.Key(Key{Name: KeyPasteStart})
+	e3.Key(Key{Name: KeyPasteEnd})
+	if called || e3.Text() != "pre" {
+		t.Fatalf("empty paste: called=%v text=%q", called, e3.Text())
+	}
+
+	// Handler error becomes a visible marker.
+	e4 := NewEditor(nil)
+	e4.SetPasteHandler(func(s string) (string, error) { return "", os.ErrPermission })
+	e4.Key(Key{Name: KeyPasteStart})
+	e4.Key(Key{Name: KeyRune, R: 'x'})
+	e4.Key(Key{Name: KeyPasteEnd})
+	if got := e4.Text(); !strings.Contains(got, "paste not saved") {
+		t.Fatalf("error marker missing: %q", got)
+	}
+}
+
+func TestEditorPasteBackspace(t *testing.T) {
+	e := NewEditor(nil)
+	e.Insert("pre")
+	var got string
+	e.SetPasteHandler(func(s string) (string, error) { got = s; return "[p]", nil })
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: 'a'})
+	e.Key(Key{Name: KeyRune, R: 'b'})
+	e.Key(Key{Name: KeyBackspace})
+	if e.pasteBytes != 1 || string(e.pasteBuf) != "a" {
+		t.Fatalf("after backspace: bytes=%d buf=%q", e.pasteBytes, string(e.pasteBuf))
+	}
+	// Leading backspace / backspace on empty paste must not touch pre-text.
+	e.Key(Key{Name: KeyBackspace})
+	e.Key(Key{Name: KeyBackspace})
+	e.Key(Key{Name: KeyPasteEnd})
+	if got != "" || e.Text() != "pre" {
+		t.Fatalf("got=%q text=%q", got, e.Text())
+	}
+
+	// Backspace after overflow must not delete pre-existing editor text.
+	e2 := NewEditor(nil)
+	e2.Insert("keep")
+	e2.SetPasteHandler(func(s string) (string, error) { return s, nil })
+	e2.Key(Key{Name: KeyPasteStart})
+	for i := 0; i < maxPasteBytes+1; i++ {
+		e2.Key(Key{Name: KeyRune, R: 'x'})
+	}
+	e2.Key(Key{Name: KeyBackspace})
+	e2.Key(Key{Name: KeyPasteEnd})
+	if got := e2.Text(); !strings.HasPrefix(got, "keep") {
+		t.Fatalf("pre-paste text lost: %q", got)
+	}
+}
+
+func TestEditorCancelPaste(t *testing.T) {
+	e := NewEditor(nil)
+	e.Insert("pre")
+	e.SetPasteHandler(func(s string) (string, error) { t.Fatal("handler called after cancel"); return s, nil })
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: 'x'})
+	e.CancelPaste()
+	if e.Pasting() || len(e.pasteBuf) != 0 || e.pasteBytes != 0 {
+		t.Fatalf("cancel left state: pasting=%v buf=%q bytes=%d", e.Pasting(), string(e.pasteBuf), e.pasteBytes)
+	}
+	e.Key(Key{Name: KeyRune, R: 'y'})
+	if got := e.Text(); got != "prey" {
+		t.Fatalf("text after cancel = %q, want prey", got)
 	}
 }

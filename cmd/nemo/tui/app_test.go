@@ -65,3 +65,53 @@ func TestSystemNoticeFlushedOnBlockSwitch(t *testing.T) {
 			thoughtAt, noticeAt, answerAt, out)
 	}
 }
+
+func TestOnKeyPasteDuringRun(t *testing.T) {
+	u, _ := testUI()
+	u.ed = terminal.NewEditor(nil)
+	u.running = true
+	u.onKey(terminal.Key{Name: terminal.KeyPasteStart})
+	u.onKey(terminal.Key{Name: terminal.KeyRune, R: 'a'})
+	u.onKey(terminal.Key{Name: terminal.KeyEnter})
+	u.onKey(terminal.Key{Name: terminal.KeyRune, R: 'b'})
+	if u.dirty {
+		t.Fatal("paste keys should not mark the UI dirty")
+	}
+	u.onKey(terminal.Key{Name: terminal.KeyRune, R: 'd', Ctrl: true}) // 0x04 in paste
+	if u.exiting {
+		t.Fatal("Ctrl+D inside paste exited the TUI")
+	}
+	u.onKey(terminal.Key{Name: terminal.KeyPasteEnd})
+	if got := u.ed.Text(); got != "a\nb" {
+		t.Fatalf("pasted text = %q, want %q", got, "a\nb")
+	}
+	if !u.dirty {
+		t.Fatal("paste end should mark the UI dirty")
+	}
+}
+
+func TestOnKeyCtrlCCancelsPaste(t *testing.T) {
+	u, _ := testUI()
+	u.ed = terminal.NewEditor(nil)
+	u.onKey(terminal.Key{Name: terminal.KeyRune, R: 'c', Ctrl: true})
+	if u.idleCtrl != 1 {
+		t.Fatalf("idleCtrl = %d, want 1", u.idleCtrl)
+	}
+	u.onKey(terminal.Key{Name: terminal.KeyPasteStart})
+	u.onKey(terminal.Key{Name: terminal.KeyRune, R: 'x'})
+	u.onKey(terminal.Key{Name: terminal.KeyRune, R: 'c', Ctrl: true}) // cancel paste
+	if u.ed.Pasting() {
+		t.Fatal("Ctrl+C did not cancel paste")
+	}
+	if u.exiting || u.idleCtrl != 0 {
+		t.Fatalf("cancel: exiting=%v idleCtrl=%d", u.exiting, u.idleCtrl)
+	}
+	if got := u.ed.Text(); got != "" {
+		t.Fatalf("cancelled paste left text %q", got)
+	}
+	// Next Ctrl+C must count as the first press, not exit.
+	u.onKey(terminal.Key{Name: terminal.KeyRune, R: 'c', Ctrl: true})
+	if u.exiting {
+		t.Fatal("second Ctrl+C exited after paste cancel")
+	}
+}

@@ -62,6 +62,8 @@ func Run(ag *nemo.Agent) (err error) {
 		return err
 	}
 	defer t.Restore()
+	pastes := &pasteStore{}
+	defer pastes.close()
 	u := &ui{
 		ag:      ag,
 		s:       nemo.NewSession(),
@@ -73,6 +75,7 @@ func Run(ag *nemo.Agent) (err error) {
 		agentCh: make(chan func(), 256),
 		quit:    make(chan struct{}),
 	}
+	u.ed.SetPasteHandler(pastes.handle)
 	u.width, _ = t.Size()
 	return u.loop()
 }
@@ -130,6 +133,24 @@ func (u *ui) loop() error {
 
 // onKey handles one keypress: interrupts, quit paths, and the editor.
 func (u *ui) onKey(k terminal.Key) {
+	if u.ed.Pasting() || k.Name == terminal.KeyPasteStart {
+		if k.Name == terminal.KeyRune && k.Ctrl && k.R == 'c' {
+			// Escape hatch for a dropped KeyPasteEnd: cancel the paste
+			// instead of leaving the TUI stuck in paste mode.
+			if u.ed.Pasting() {
+				u.ed.CancelPaste()
+				u.dirty = true
+			}
+			u.idleCtrl = 0
+			return
+		}
+		u.ed.Key(k)
+		if !u.ed.Pasting() {
+			u.idleCtrl = 0 // paste isn't an idle-Ctrl+C keystroke
+			u.dirty = true // paste ended; content (or marker) changed
+		}
+		return
+	}
 	switch {
 	case k.Name == terminal.KeyRune && k.Ctrl && k.R == 'c':
 		// In raw mode Ctrl-C arrives in-band — no race with the tty's

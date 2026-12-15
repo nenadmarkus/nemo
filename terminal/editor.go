@@ -13,26 +13,52 @@ import (
 )
 
 const (
-	histCap      = 500 // history entries kept in memory
-	editorWindow = 12  // max editor lines shown (windowed around the cursor)
+	histCap       = 500     // history entries kept in memory
+	editorWindow  = 12      // max editor lines shown (windowed around the cursor)
+	maxPasteBytes = 1 << 20 // pastes over this are dropped instead of buffered
 )
 
 // Editor is one editable prompt.
 type Editor struct {
-	buf       []rune
-	cur       int // rune index
-	history   []string
-	hIdx      int // len(history) = live draft
-	draft     string
-	paste     bool
-	pending   []string // full candidate names for cycling + the ghost line
-	tokStart  int      // rune index where the candidates' token starts
-	pendIdx   int      // candidate chosen by cycling (-1 = lcp only)
-	completer Completer
+	buf           []rune
+	cur           int // rune index
+	history       []string
+	hIdx          int // len(history) = live draft
+	draft         string
+	paste         bool
+	pasteBuf      []rune
+	pasteBytes    int
+	pasteOverflow bool
+	pasteHandler  func(string) (string, error)
+	pending       []string // full candidate names for cycling + the ghost line
+	tokStart      int      // rune index where the candidates' token starts
+	pendIdx       int      // candidate chosen by cycling (-1 = lcp only)
+	completer     Completer
 }
 
 // NewEditor builds an editor around a completer (nil disables Tab).
 func NewEditor(c Completer) *Editor { return &Editor{completer: c} }
+
+// SetPasteHandler installs the callback that receives a completed bracketed
+// paste. Returning text unchanged keeps the default inline insertion; the
+// callback may instead save the paste and return a marker. A returned error
+// is shown in the editor as a dropped-paste marker.
+func (e *Editor) SetPasteHandler(f func(string) (string, error)) {
+	e.pasteHandler = f
+}
+
+// Pasting reports whether a bracketed paste is in progress.
+func (e *Editor) Pasting() bool { return e.paste }
+
+// CancelPaste abandons an in-progress bracketed paste, dropping its buffer
+// and leaving the editor's existing text untouched. It is the escape hatch
+// for a lost KeyPasteEnd.
+func (e *Editor) CancelPaste() {
+	e.paste = false
+	e.pasteBuf = nil
+	e.pasteBytes = 0
+	e.pasteOverflow = false
+}
 
 // Insert inserts s at the cursor; tabs become spaces, control runes other
 // than newline are dropped.
@@ -53,6 +79,48 @@ func (e *Editor) insertRune(r rune) {
 	copy(e.buf[e.cur+1:], e.buf[e.cur:])
 	e.buf[e.cur] = r
 	e.cur++
+}
+
+func (e *Editor) appendPaste(r rune) {
+	if e.pasteOverflow {
+		return
+	}
+	n := utf8.RuneLen(r)
+	if e.pasteBytes+n > maxPasteBytes {
+		e.pasteOverflow = true
+		e.pasteBuf = nil
+		e.pasteBytes = 0
+		return
+	}
+	e.pasteBuf = append(e.pasteBuf, r)
+	e.pasteBytes += n
+}
+
+// finishPaste delivers the buffered paste to the handler (or inserts it
+// inline when there is none) and clears the paste buffer.
+func (e *Editor) finishPaste() {
+	e.paste = false
+	text := string(e.pasteBuf)
+	e.pasteBuf = nil
+	e.pasteBytes = 0
+	if e.pasteOverflow {
+		e.pasteOverflow = false
+		e.Insert("[paste too large; dropped]")
+		return
+	}
+	if text == "" {
+		return
+	}
+	if e.pasteHandler == nil {
+		e.Insert(text)
+		return
+	}
+	out, err := e.pasteHandler(text)
+	if err != nil {
+		e.Insert("[paste not saved: " + err.Error() + "]")
+		return
+	}
+	e.Insert(out)
 }
 
 // Text returns the whole buffer.
@@ -112,15 +180,26 @@ func (e *Editor) Key(k Key) bool {
 	if e.paste {
 		switch k.Name {
 		case KeyEnter, KeyShiftEnter:
-			e.insertRune('\n')
+			e.appendPaste('\n')
 		case KeyTab:
-			e.insertRune(' ')
+			e.appendPaste('\t')
 		case KeyRune:
-			e.Insert(string(k.R))
+			if k.Ctrl || k.Alt {
+				// Control bytes arrive as Ctrl+letter keys; drop them rather
+				// than appending the letter. ESC-prefixed sequences likewise.
+			} else if k.R == '\t' || k.R == '\n' || k.R >= ' ' {
+				e.appendPaste(k.R)
+			}
 		case KeyBackspace:
-			e.backspace()
+			if !e.pasteOverflow {
+				if n := len(e.pasteBuf); n > 0 {
+					r := e.pasteBuf[n-1]
+					e.pasteBuf = e.pasteBuf[:n-1]
+					e.pasteBytes -= utf8.RuneLen(r)
+				}
+			}
 		case KeyPasteEnd:
-			e.paste = false
+			e.finishPaste()
 		}
 		return false
 	}
@@ -163,6 +242,9 @@ func (e *Editor) Key(k Key) bool {
 		e.cur = e.lineEnd()
 	case KeyPasteStart:
 		e.paste = true
+		e.pasteBuf = nil
+		e.pasteBytes = 0
+		e.pasteOverflow = false
 	case KeyPasteEnd:
 		e.paste = false
 	case KeyRune:
