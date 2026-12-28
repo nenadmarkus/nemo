@@ -3472,28 +3472,40 @@ func loadLiveTestConfig(t *testing.T) liveTestConfig {
 func TestLiveCompaction(t *testing.T) {
 	cfg := loadLiveTestConfig(t)
 
-	newAgent := func(window int) *Agent {
+	newAgent := func(window int, comp CompactionConfig, tools ...Tool) *Agent {
+		if len(tools) == 0 {
+			tools = []Tool{NewReadTool(nil)}
+		}
 		return &Agent{
 			Name:              "live-test",
 			Endpoint:          cfg.Endpoint,
 			APIKey:            cfg.APIKey,
 			Model:             cfg.Model,
-			Tools:             []Tool{NewReadTool(nil)},
+			Tools:             tools,
 			Extra:             cfg.Extra,
 			Temperature:       cfg.Temperature,
 			MaxTokens:         cfg.MaxTokens,
 			MaxToolIterations: 10,
 			ContextWindow:     window,
-			Compaction:        cfg.Compaction,
+			Compaction:        comp,
 			SystemPrompt:      ResolveSystemPrompt(cfg.SystemPrompt),
 		}
+	}
+
+	hasFileBase := func(paths []string, base string) bool {
+		for _, p := range paths {
+			if filepath.Base(p) == base {
+				return true
+			}
+		}
+		return false
 	}
 
 	t.Run("manual_compact_and_recall", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		ag := newAgent(cfg.ContextWindow)
+		ag := newAgent(cfg.ContextWindow, cfg.Compaction)
 		s := NewSession()
 		logSys := func(msg string) { t.Logf("[system] %s", msg) }
 
@@ -3517,14 +3529,7 @@ func TestLiveCompaction(t *testing.T) {
 		if s.Compaction.Count != 1 {
 			t.Fatalf("Compaction.Count = %d, want 1 (notices: %v)", s.Compaction.Count, compactNotices)
 		}
-		hasGoMod := false
-		for _, p := range s.Compaction.ReadFiles {
-			if filepath.Base(p) == "go.mod" {
-				hasGoMod = true
-				break
-			}
-		}
-		if !hasGoMod {
+		if !hasFileBase(s.Compaction.ReadFiles, "go.mod") {
 			t.Errorf("ReadFiles = %v, want go.mod tracked", s.Compaction.ReadFiles)
 		}
 		if ans := s.FinalAnswer(); ans != "" {
@@ -3568,7 +3573,7 @@ func TestLiveCompaction(t *testing.T) {
 		// Tiny context_window (8192 -> reserve 2048, threshold 6144, keep 3072)
 		// triggers proactive mid-turn compaction on a few read calls without
 		// spending 1M tokens.
-		ag := newAgent(8192)
+		ag := newAgent(8192, cfg.Compaction)
 		s := NewSession()
 		var notices []string
 		logSys := func(msg string) {
@@ -3602,4 +3607,208 @@ func TestLiveCompaction(t *testing.T) {
 		}
 		t.Logf("proactive answer: %s (compactions=%d, total usage: %s)", s.FinalAnswer(), s.Compaction.Count, s.Usage)
 	})
+
+	t.Run("iterative_compaction_and_file_promotion", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		notePath := filepath.Join(t.TempDir(), "note.txt")
+		if err := os.WriteFile(notePath, []byte("status: draft\nowner: nemo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		ag := newAgent(cfg.ContextWindow, cfg.Compaction, NewReadTool(nil), NewEditTool())
+		s := NewSession()
+		logSys := func(msg string) { t.Logf("[system] %s", msg) }
+
+		// Turn 1: read note.txt and plant ALPHA_CONSTRAINT.
+		if err := ag.Run(ctx, s,
+			fmt.Sprintf("Use the read tool to read %s. Remember this exact constraint token: ALPHA_CONSTRAINT. Reply in one short sentence.", notePath),
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+
+		// Compaction #1: note.txt tracked in ReadFiles only.
+		if err := ag.Run(ctx, s, "/compact preserve ALPHA_CONSTRAINT and tracked files", nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("compaction #1 failed: %v", err)
+		}
+		if s.Compaction.Count != 1 {
+			t.Fatalf("Compaction.Count = %d, want 1", s.Compaction.Count)
+		}
+		if !hasFileBase(s.Compaction.ReadFiles, "note.txt") || hasFileBase(s.Compaction.ModifiedFiles, "note.txt") {
+			t.Fatalf("after compaction #1: ReadFiles=%v ModifiedFiles=%v, want note.txt in ReadFiles only",
+				s.Compaction.ReadFiles, s.Compaction.ModifiedFiles)
+		}
+
+		// Turn 2: edit note.txt and plant BETA_CONSTRAINT.
+		if err := ag.Run(ctx, s,
+			fmt.Sprintf("Use the edit tool on %s to replace \"status: draft\" with \"status: ready\". Also remember this exact constraint token: BETA_CONSTRAINT. Reply in one short sentence.", notePath),
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("turn 2 failed: %v", err)
+		}
+		disk, err := os.ReadFile(notePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(disk), "status: ready") {
+			t.Fatalf("note.txt on disk = %q, want status: ready", string(disk))
+		}
+
+		// Compaction #2 (iterative update via <previous-summary>): note.txt promoted to ModifiedFiles.
+		if err := ag.Run(ctx, s, "/compact preserve both ALPHA_CONSTRAINT and BETA_CONSTRAINT and file edits", nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("compaction #2 failed: %v", err)
+		}
+		if s.Compaction.Count != 2 {
+			t.Fatalf("Compaction.Count = %d, want 2", s.Compaction.Count)
+		}
+		if hasFileBase(s.Compaction.ReadFiles, "note.txt") || !hasFileBase(s.Compaction.ModifiedFiles, "note.txt") {
+			t.Errorf("after compaction #2: ReadFiles=%v ModifiedFiles=%v, want note.txt promoted to ModifiedFiles",
+				s.Compaction.ReadFiles, s.Compaction.ModifiedFiles)
+		}
+		t.Logf("iterative summary:\n%s", s.Compaction.Summary)
+
+		// Turn 3: recall both constraints across two compactions.
+		if err := ag.Run(ctx, s,
+			"Without calling any tools, list both exact constraint tokens I gave you in this session.",
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("turn 3 failed: %v", err)
+		}
+		ans := s.FinalAnswer()
+		t.Logf("iterative recall answer: %s (total usage: %s)", ans, s.Usage)
+		if !strings.Contains(ans, "ALPHA_CONSTRAINT") || !strings.Contains(ans, "BETA_CONSTRAINT") {
+			t.Errorf("answer lost one of the constraints: %q", ans)
+		}
+	})
+
+	t.Run("proactive_clean_boundary_with_kept_recent", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		// Window 8192 -> reserve 2048, threshold 6144; KeepRecentTokens 2500 (< maxKeep 3072).
+		// Turn 1 reads ~3.5-4.5k tokens (< 6144); Turn 2 adds ~450 tokens (< 6144);
+		// Turn 3 adds ~2300 tokens (> 6144), so the backward walk (2300 + ~50 + 450 >= 2500)
+		// cuts cleanly at Turn 2's user message, inserting the synthetic ack and keeping
+		// Turn 2 verbatim while summarizing Turn 1.
+		comp := cfg.Compaction
+		comp.ReserveTokens = 2048
+		comp.KeepRecentTokens = 2500
+		ag := newAgent(8192, comp)
+		s := NewSession()
+		logSys := func(msg string) { t.Logf("[system] %s", msg) }
+
+		if err := ag.Run(ctx, s,
+			"Use the read tool to read nemo.go lines 1-350 (offset=1, limit=350) and remember older token OLD_EPOCH_TOKEN. Reply in one short sentence.",
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+		if s.Compaction.Count != 0 {
+			t.Fatalf("unexpected compaction during turn 1: count=%d", s.Compaction.Count)
+		}
+
+		// Turn 2: ~1800 bytes (~450 tokens), kept verbatim after proactive compaction in turn 3.
+		turn2Prompt := "Remember recent token RECENT_TOKEN_42. Reply with just OK.\n" +
+			strings.Repeat("Background note for turn two keeping context around four hundred tokens. ", 24)
+		if err := ag.Run(ctx, s, turn2Prompt, nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("turn 2 failed: %v", err)
+		}
+		if s.Compaction.Count != 0 {
+			t.Fatalf("unexpected compaction during turn 2: count=%d", s.Compaction.Count)
+		}
+
+		// Turn 3: ~9200 bytes (~2300 tokens) crosses threshold 6144 before Turn 3's LLM call.
+		turn3Prompt := "Without calling any tools, reply with both exact tokens I gave you: the older one and the recent one.\n" +
+			strings.Repeat("Padding sentence to push prompt past the small 6144-token test threshold cleanly. ", 110)
+		if err := ag.Run(ctx, s, turn3Prompt, nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("turn 3 failed: %v", err)
+		}
+		if s.Compaction.Count < 1 {
+			t.Fatalf("expected proactive clean-boundary compaction in turn 3, got count=%d", s.Compaction.Count)
+		}
+		// Clean user boundary must have [system, summary(user), ack(assistant), kept(user)...].
+		if len(s.Messages) < 5 || !isCompactionSummaryMessage(s.Messages[1]) || !isCompactionAckAt(s.Messages, 2) || s.Messages[3]["role"] != "user" {
+			t.Errorf("expected clean user boundary with synthetic ack; roles=%v", messageRoles(s.Messages))
+		}
+		// Turn 2's user message must remain verbatim in kept messages.
+		keptTurn2 := false
+		for _, m := range s.Messages[3:] {
+			if c, _ := m["content"].(string); m["role"] == "user" && strings.Contains(c, "RECENT_TOKEN_42") {
+				keptTurn2 = true
+				break
+			}
+		}
+		if !keptTurn2 {
+			t.Errorf("expected Turn 2 (RECENT_TOKEN_42) kept verbatim after clean-boundary compaction")
+		}
+		ans := s.FinalAnswer()
+		t.Logf("clean-boundary answer: %s (compactions=%d, roles=%v, usage: %s)", ans, s.Compaction.Count, messageRoles(s.Messages), s.Usage)
+		if !strings.Contains(ans, "OLD_EPOCH_TOKEN") || !strings.Contains(ans, "RECENT_TOKEN_42") {
+			t.Errorf("answer lost one of the tokens: %q", ans)
+		}
+	})
+
+	t.Run("mid_turn_compaction_cancel_rollback_and_continue", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		ag := newAgent(8192, cfg.Compaction)
+		s := NewSession()
+		logSys := func(msg string) { t.Logf("[system] %s", msg) }
+
+		// Turn 1: seed a small valid session with a token to verify post-rollback continuity.
+		if err := ag.Run(ctx, s,
+			"Remember token ROLLBACK_SURVIVED and reply with just OK.",
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("seed turn failed: %v", err)
+		}
+		cp := s.Checkpoint()
+		preLen := len(s.Messages)
+
+		// Turn 2: trigger mid-turn compaction, then cancel synchronously from onSystem
+		// right after compaction completes (before the post-compaction LLM call starts).
+		turnCtx, cancelTurn := context.WithCancel(ctx)
+		defer cancelTurn()
+		compacted := false
+		err := ag.Run(turnCtx, s,
+			"Read nemo.go lines 1-350 (offset=1, limit=350) and lines 351-700 (offset=351, limit=350), then name two constants.",
+			nil, nil, func(msg string) {
+				t.Logf("[system] %s", msg)
+				if strings.HasPrefix(msg, "compacted ") {
+					compacted = true
+					cancelTurn()
+				}
+			}, nil, nil)
+		if !compacted {
+			t.Fatalf("expected mid-turn compaction notice before cancel; err=%v", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after cancel in onSystem, got %v", err)
+		}
+
+		// Roll back to pre-turn checkpoint and verify clean restoration.
+		s.Rollback(cp)
+		if len(s.Messages) != preLen || s.Compaction.Count != 0 {
+			t.Fatalf("rollback did not restore pre-turn state: len=%d (want %d) count=%d",
+				len(s.Messages), preLen, s.Compaction.Count)
+		}
+
+		// Turn 3: verify the rolled-back session is accepted cleanly by the live provider.
+		if err := ag.Run(ctx, s,
+			"Without calling any tools, repeat the exact token I asked you to remember.",
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("post-rollback turn failed: %v", err)
+		}
+		ans := s.FinalAnswer()
+		t.Logf("post-rollback answer: %s (total usage: %s)", ans, s.Usage)
+		if !strings.Contains(ans, "ROLLBACK_SURVIVED") {
+			t.Errorf("post-rollback answer lost token: %q", ans)
+		}
+	})
+}
+
+func messageRoles(msgs []map[string]any) []string {
+	out := make([]string, len(msgs))
+	for i, m := range msgs {
+		out[i], _ = m["role"].(string)
+	}
+	return out
 }
