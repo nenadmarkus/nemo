@@ -111,21 +111,28 @@ podman run --rm -it \
   nemo
 ```
 
-The image pins `nemo` to UID/GID `1000:1000`. Under rootless Podman,
-`--userns=keep-id:uid=1000,gid=1000` maps your host user to `nemo` inside the
-container so `/work` is writable (with files owned by your host user),
-`/config.json` is readable even at mode `0600`, and `/home/nemo` has matching
-ownership. If `nemo-home` was created earlier without `--userns=keep-id`,
-remove it once with `podman volume rm nemo-home` so it is recreated with the
-right ownership. On SELinux-enforcing distributions (such as Fedora or RHEL),
-append `,Z` to the `/work` mount and `,z` to the `/config.json` mount.
+The image defaults `nemo` to UID/GID `1000:1000` (override at build time with
+`--build-arg USER_UID=$(id -u) --build-arg USER_GID=$(id -g)` if needed). Under
+rootless Podman, `--userns=keep-id:uid=1000,gid=1000` maps your host user to
+`nemo` inside the container so `/work` is writable (with files owned by your
+host user), `/config.json` is readable even at mode `0600`, and `/home/nemo`
+has matching ownership. If `nemo-home` was created earlier without
+`--userns=keep-id`, remove it once with `podman volume rm nemo-home` so it is
+recreated with the right ownership. On SELinux-enforcing distributions (such as
+Fedora or RHEL), append `,Z` to the `/work` mount and `,z` to the
+`/config.json` mount.
 
 `/config.json` is a read-only bind mount of the host config, independent of the
 home volume; it is mounted `:ro` and nothing in the container writes to it.
 
-The image ships Go, Node.js (LTS), the .NET SDK, Python and a headless
-Chromium. The toolchain state directories already point into the home volume
-(`GOPATH`, `GOCACHE`, `NUGET_PACKAGES`, `NPM_CONFIG_PREFIX`, `PIPX_HOME`), so
+The image ships Go, Node.js (LTS) + `pnpm`, the .NET SDK, Python + `uv`, C/C++
+build and binary tools (`cmake`, `ninja`, `gdb`, `strace`, `patchelf`), data
+and rendering CLIs (`sqlite3`, `jq`, `yq`, `shellcheck`, `graphviz`,
+`imagemagick`, `rsvg-convert`), headless Chromium, and a headless X11/D-Bus
+stack (`xvfb`, `openbox`, `xdotool`, `wmctrl`, `scrot`, Mesa software GL).
+`tini` runs as PID 1 so spawned subprocesses are reaped cleanly. The toolchain
+state directories already point into the home volume (`GOPATH`, `GOCACHE`,
+`NUGET_PACKAGES`, `NPM_CONFIG_PREFIX`, `PNPM_HOME`, `PIPX_HOME`, `UV_*`), so
 installs work without touching the read-only rootfs; the Chromium bundles are
 the exception and live on the image itself. To verify the wiring:
 
