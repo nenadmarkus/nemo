@@ -3397,3 +3397,209 @@ func TestAgentRunProactiveReactiveSilentOverflowAndSlashCompact(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in live API compaction test.
+//
+// Skipped during normal `go test ./...`. Run against a real endpoint with:
+//
+//	NEMO_LIVE_CONFIG=~/.nemo/config.json go test -v -run TestLiveCompaction .
+//
+// NEMO_LIVE_CONFIG accepts either a path to a JSON config file or inline JSON
+// (matching cmd/nemo's -config flag; both "endpoint" and "base_url" work).
+// ---------------------------------------------------------------------------
+
+type liveTestConfig struct {
+	Endpoint      string           `json:"endpoint"`
+	BaseURL       string           `json:"base_url"`
+	APIKey        string           `json:"api_key"`
+	Model         string           `json:"model"`
+	Temperature   *float64         `json:"temperature"`
+	MaxTokens     int              `json:"max_tokens"`
+	ContextWindow int              `json:"context_window"`
+	Compaction    CompactionConfig `json:"compaction"`
+	SystemPrompt  string           `json:"system_prompt"`
+	Extra         map[string]any   `json:"extra"`
+}
+
+func loadLiveTestConfig(t *testing.T) liveTestConfig {
+	t.Helper()
+	raw := strings.TrimSpace(os.Getenv("NEMO_LIVE_CONFIG"))
+	if raw == "" {
+		t.Skip("set NEMO_LIVE_CONFIG=<path-or-json> to run live compaction tests")
+	}
+
+	var data []byte
+	if strings.HasPrefix(raw, "{") {
+		data = []byte(raw)
+	} else {
+		path := raw
+		if strings.HasPrefix(path, "~/") {
+			if home, err := os.UserHomeDir(); err == nil {
+				path = filepath.Join(home, path[2:])
+			}
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read NEMO_LIVE_CONFIG %s: %v", path, err)
+		}
+		data = b
+	}
+
+	var cfg liveTestConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("parse NEMO_LIVE_CONFIG JSON: %v", err)
+	}
+	if err := ValidateExtra(&Agent{Extra: cfg.Extra}); err != nil {
+		t.Fatalf("invalid NEMO_LIVE_CONFIG extra: %v", err)
+	}
+	if cfg.Endpoint == "" {
+		cfg.Endpoint = cfg.BaseURL
+	}
+	cfg.Endpoint = strings.TrimRight(cfg.Endpoint, "/")
+	if cfg.Endpoint == "" {
+		t.Fatal("NEMO_LIVE_CONFIG needs base_url or endpoint")
+	}
+	if !strings.HasSuffix(cfg.Endpoint, "/chat/completions") && !strings.HasSuffix(cfg.Endpoint, "/completions") {
+		cfg.Endpoint += "/chat/completions"
+	}
+	if cfg.Model == "" {
+		t.Fatal("NEMO_LIVE_CONFIG needs model")
+	}
+	return cfg
+}
+
+func TestLiveCompaction(t *testing.T) {
+	cfg := loadLiveTestConfig(t)
+
+	newAgent := func(window int) *Agent {
+		return &Agent{
+			Name:              "live-test",
+			Endpoint:          cfg.Endpoint,
+			APIKey:            cfg.APIKey,
+			Model:             cfg.Model,
+			Tools:             []Tool{NewReadTool(nil)},
+			Extra:             cfg.Extra,
+			Temperature:       cfg.Temperature,
+			MaxTokens:         cfg.MaxTokens,
+			MaxToolIterations: 10,
+			ContextWindow:     window,
+			Compaction:        cfg.Compaction,
+			SystemPrompt:      ResolveSystemPrompt(cfg.SystemPrompt),
+		}
+	}
+
+	t.Run("manual_compact_and_recall", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		ag := newAgent(cfg.ContextWindow)
+		s := NewSession()
+		logSys := func(msg string) { t.Logf("[system] %s", msg) }
+
+		// Turn 1: read go.mod and establish a concrete constraint to preserve.
+		if err := ag.Run(ctx, s,
+			"Use the read tool to read go.mod. Remember this exact constraint token: NEVER_TOUCH_DOCKERFILE. Reply in one short sentence.",
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+		t.Logf("turn 1 answer: %s (usage: %s)", s.FinalAnswer(), s.Usage)
+
+		// Turn 2: manual /compact via Agent.Run short-circuit.
+		var compactNotices []string
+		if err := ag.Run(ctx, s, "/compact focus on the constraint token and files read",
+			nil, nil, func(msg string) {
+				t.Logf("[system] %s", msg)
+				compactNotices = append(compactNotices, msg)
+			}, nil, nil); err != nil {
+			t.Fatalf("/compact failed: %v", err)
+		}
+		if s.Compaction.Count != 1 {
+			t.Fatalf("Compaction.Count = %d, want 1 (notices: %v)", s.Compaction.Count, compactNotices)
+		}
+		hasGoMod := false
+		for _, p := range s.Compaction.ReadFiles {
+			if filepath.Base(p) == "go.mod" {
+				hasGoMod = true
+				break
+			}
+		}
+		if !hasGoMod {
+			t.Errorf("ReadFiles = %v, want go.mod tracked", s.Compaction.ReadFiles)
+		}
+		if ans := s.FinalAnswer(); ans != "" {
+			t.Errorf("FinalAnswer after full /compact = %q, want empty (synthetic ack must be skipped)", ans)
+		}
+		t.Logf("compacted summary:\n%s", s.Compaction.Summary)
+
+		// Turn 3: immediate repeat /compact must be a no-op.
+		var repeatNotices []string
+		usageBeforeRepeat := s.Usage
+		if err := ag.Run(ctx, s, "/compact", nil, nil, func(msg string) {
+			t.Logf("[system] %s", msg)
+			repeatNotices = append(repeatNotices, msg)
+		}, nil, nil); err != nil {
+			t.Fatalf("repeat /compact failed: %v", err)
+		}
+		if s.Compaction.Count != 1 || s.Usage != usageBeforeRepeat || !contains(repeatNotices, "nothing to compact") {
+			t.Errorf("repeat /compact should skip: count=%d notices=%v", s.Compaction.Count, repeatNotices)
+		}
+
+		// Turn 4: follow-up turn confirms provider accepts compacted history and retains context.
+		if err := ag.Run(ctx, s,
+			"Without calling any tools, state the exact constraint token I gave you and the file we read.",
+			nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("post-compact follow-up failed: %v", err)
+		}
+		ans := s.FinalAnswer()
+		t.Logf("post-compact answer: %s (total usage: %s)", ans, s.Usage)
+		if !strings.Contains(ans, "NEVER_TOUCH_DOCKERFILE") {
+			t.Errorf("post-compact answer lost constraint token: %q", ans)
+		}
+		if !strings.Contains(ans, "go.mod") {
+			t.Errorf("post-compact answer lost file path go.mod: %q", ans)
+		}
+	})
+
+	t.Run("proactive_mid_turn_compaction", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		// Tiny context_window (8192 -> reserve 2048, threshold 6144, keep 3072)
+		// triggers proactive mid-turn compaction on a few read calls without
+		// spending 1M tokens.
+		ag := newAgent(8192)
+		s := NewSession()
+		var notices []string
+		logSys := func(msg string) {
+			t.Logf("[system] %s", msg)
+			notices = append(notices, msg)
+		}
+
+		// Seed a short initial exchange so there is prior turn history too.
+		if err := ag.Run(ctx, s, "Say OK.", nil, nil, logSys, nil, nil); err != nil {
+			t.Fatalf("seed turn failed: %v", err)
+		}
+
+		err := ag.Run(ctx, s,
+			"Read nemo.go lines 1-350 (offset=1, limit=350) and lines 351-700 (offset=351, limit=350), "+
+				"then in one brief sentence name two constants defined in those lines.",
+			nil, nil, logSys,
+			func(id, name, args string) { t.Logf("[tool start] %s %s %s", id, name, args) },
+			func(id, name, args string, ok bool, detail string) {
+				t.Logf("[tool end] %s %s ok=%v (%d bytes)", id, name, ok, len(detail))
+			},
+		)
+		if err != nil {
+			t.Fatalf("proactive mid-turn run failed: %v", err)
+		}
+		if s.Compaction.Count < 1 {
+			t.Fatalf("expected proactive mid-turn compaction (window=8192), got Compaction.Count=%d (notices: %v)",
+				s.Compaction.Count, notices)
+		}
+		if strings.TrimSpace(s.FinalAnswer()) == "" {
+			t.Errorf("empty FinalAnswer after proactive mid-turn compaction")
+		}
+		t.Logf("proactive answer: %s (compactions=%d, total usage: %s)", s.FinalAnswer(), s.Compaction.Count, s.Usage)
+	})
+}
