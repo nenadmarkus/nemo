@@ -271,7 +271,7 @@ func (u *ui) startTurn(input string) {
 	u.finalizeBlock(newBlock(bUser, input))
 	u.running = true
 	u.unwinding = false
-	before := len(u.s.Messages)
+	cp := u.s.Checkpoint()
 	uBefore := u.s.Usage
 
 	baseCtx := nemo.WithDisplay(context.Background(), func(d string) {
@@ -283,14 +283,14 @@ func (u *ui) startTurn(input string) {
 	go func() {
 		err := u.ag.Run(turnCtx, u.s, input, onR, onC, onS, onTS, onTE)
 		cancel()
-		u.push(func() { u.endTurn(err, before, uBefore) })
+		u.push(func() { u.endTurn(err, cp, uBefore) })
 	}()
 }
 
 // endTurn closes the turn: dangling open blocks are finalized, a failed
 // or interrupted run is rolled back out of the history (partial exchanges
 // stay invalid), and the usage delta is reported.
-func (u *ui) endTurn(err error, before int, uBefore nemo.Usage) {
+func (u *ui) endTurn(err error, cp nemo.SessionCheckpoint, uBefore nemo.Usage) {
 	unwound := u.unwinding
 	u.running = false
 	u.unwinding = false
@@ -303,7 +303,7 @@ func (u *ui) endTurn(err error, before int, uBefore nemo.Usage) {
 	}
 	u.tools = nil
 	if err != nil {
-		u.s.Messages = u.s.Messages[:before]
+		u.s.Rollback(cp)
 		if errors.Is(err, context.Canceled) {
 			u.finalizeBlock(newBlock(bSystem, "interrupted; turn dropped"))
 		} else {

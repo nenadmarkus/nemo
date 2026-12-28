@@ -582,15 +582,14 @@ func (b *Broker) startTurnLocked(prompt string) string {
 	}
 
 	go func() {
-		before := len(b.session.Messages)
+		cp := b.session.Checkpoint()
 		uBefore := b.session.Usage
 		err := b.runner.Run(runCtx, b.session, prompt, onReasoning, onContent, onSystem, onToolStart, onToolEnd)
 		cancel()
 
 		inContext := true
 		if err != nil {
-			clear(b.session.Messages[before:])
-			b.session.Messages = b.session.Messages[:before]
+			b.session.Rollback(cp)
 			inContext = false
 		}
 		turnUsage := b.session.Usage.Delta(uBefore)

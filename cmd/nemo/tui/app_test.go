@@ -2,9 +2,11 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
+	"nemo"
 	"nemo/terminal"
 )
 
@@ -218,5 +220,31 @@ func TestTakeInputAbortsOnSerializeError(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "cannot submit paste") {
 		t.Fatalf("notice missing: %q", buf.String())
+	}
+}
+
+func TestEndTurnRollbackAfterMidTurnCompaction(t *testing.T) {
+	u, _ := testUI()
+	u.s = &nemo.Session{Messages: []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "u1"},
+		{"role": "assistant", "content": "a1"},
+		{"role": "user", "content": "u2"},
+		{"role": "assistant", "content": "a2"},
+	}}
+	cp := u.s.Checkpoint()
+	uBefore := u.s.Usage
+
+	// Simulate mid-turn compaction shrinking Messages below pre-turn length,
+	// followed by turn cancellation.
+	u.s.Messages = []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "compacted"},
+	}
+	u.running = true
+	u.endTurn(context.Canceled, cp, uBefore)
+
+	if len(u.s.Messages) != 5 || u.s.Messages[4]["content"] != "a2" {
+		t.Fatalf("endTurn did not restore pre-turn checkpoint: %#v", u.s.Messages)
 	}
 }

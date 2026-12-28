@@ -23,6 +23,7 @@
 //	                display, done})     each optional, receives one object
 //	nemo.startRun(configJSON, prompt) -> run id (exchange runs async)
 //	nemo.send(runID, configJSON, message) -> run id (follow-up turn)
+//	nemo.compact(runID, configJSON, instructions) -> run id (compact session)
 //	nemo.cancel(runID)
 //	nemo.sessionMessages(runID)       -> JSON string of the history
 //	nemo.usage(runID)                 -> JSON string of token/cost usage
@@ -291,16 +292,18 @@ func errMessage(v js.Value) string {
 // TUI's `base_url` (an API root like "https://api.openai.com/v1"), so a
 // config that works in the terminal client works here unchanged.
 type runConfig struct {
-	Endpoint     string          `json:"endpoint"`
-	BaseURL      string          `json:"base_url"`
-	APIKey       string          `json:"api_key"`
-	Model        string          `json:"model"`
-	Temperature  *float64        `json:"temperature"`
-	MaxTokens    int             `json:"max_tokens"`
-	SystemPrompt string          `json:"system_prompt"`
-	MaxIter      int             `json:"max_tool_iterations"`
-	Tools        json.RawMessage `json:"tools"` // "" = all JS-registered tools; otherwise a JSON array of names
-	Extra        map[string]any  `json:"extra"` // other request-body keys, merged verbatim
+	Endpoint      string                `json:"endpoint"`
+	BaseURL       string                `json:"base_url"`
+	APIKey        string                `json:"api_key"`
+	Model         string                `json:"model"`
+	Temperature   *float64              `json:"temperature"`
+	MaxTokens     int                   `json:"max_tokens"`
+	ContextWindow int                   `json:"context_window"`
+	Compaction    nemo.CompactionConfig `json:"compaction"`
+	SystemPrompt  string                `json:"system_prompt"`
+	MaxIter       int                   `json:"max_tool_iterations"`
+	Tools         json.RawMessage       `json:"tools"` // "" = all JS-registered tools; otherwise a JSON array of names
+	Extra         map[string]any        `json:"extra"` // other request-body keys, merged verbatim
 }
 
 // normalize folds base_url into endpoint, appending /chat/completions
@@ -422,6 +425,8 @@ func driveRun(id int, ctx context.Context, r *run, cfg runConfig, tools []nemo.T
 		Temperature:       cfg.Temperature,
 		MaxTokens:         cfg.MaxTokens,
 		MaxToolIterations: cfg.MaxIter,
+		ContextWindow:     cfg.ContextWindow,
+		Compaction:        cfg.Compaction,
 		SystemPrompt:      nemo.ResolveSystemPrompt(cfg.SystemPrompt),
 		Tools:             tools,
 	}
@@ -515,6 +520,103 @@ func sendJS() js.Func {
 		runMu.Unlock()
 
 		go driveRun(id, ctx, r, cfg, resolveTools(cfg.Tools), message)
+		return id
+	})
+}
+
+// driveCompact compacts an existing session asynchronously, forwarding system
+// notices and finishing with a done event (same generation/supersede rules as
+// driveRun).
+func driveCompact(id int, ctx context.Context, r *run, cfg runConfig, instructions string) {
+	r.mu.Lock()
+	genSnapshot := r.gen
+	r.mu.Unlock()
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.mu.Lock()
+			alive := r.gen == genSnapshot
+			r.mu.Unlock()
+			if alive {
+				emitEvent("done", map[string]any{"run": id, "error": fmt.Sprintf("panic: %v", rec)})
+			}
+		}
+	}()
+
+	ag := &nemo.Agent{
+		Endpoint:      cfg.Endpoint,
+		APIKey:        cfg.APIKey,
+		Model:         cfg.Model,
+		Extra:         cfg.Extra,
+		Temperature:   cfg.Temperature,
+		MaxTokens:     cfg.MaxTokens,
+		ContextWindow: cfg.ContextWindow,
+		Compaction:    cfg.Compaction,
+		SystemPrompt:  nemo.ResolveSystemPrompt(cfg.SystemPrompt),
+	}
+
+	alive := func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.gen == genSnapshot
+	}
+
+	emit := func(event string, payload map[string]any) {
+		if !alive() {
+			return
+		}
+		payload["run"] = id
+		emitEvent(event, payload)
+	}
+
+	res, err := ag.Compact(ctx, r.session, instructions, func(s string) {
+		emit("system", map[string]any{"message": s})
+	})
+	skipped := res != nil && res.Skipped
+	if err == nil && skipped {
+		emit("system", map[string]any{"message": "nothing to compact"})
+	}
+	emit("done", map[string]any{
+		"error":   errString(err),
+		"usage":   r.session.Usage.String(),
+		"skipped": skipped,
+	})
+}
+
+// compact(runID, configJSON, instructions) compacts older history in an
+// existing session, superseding any in-flight turn on runID the same way
+// send() does. Unknown ids or invalid configs fail with a done event.
+func compactJS() js.Func {
+	return js.FuncOf(func(this js.Value, args []js.Value) any {
+		id := optionalInt(args)
+		cfgJSON, instructions := jsString(args, 1), jsString(args, 2)
+
+		var cfg runConfig
+		if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
+			emitEvent("done", map[string]any{"run": id, "error": fmt.Sprintf("bad config: %v", err)})
+			return -1
+		}
+		if err := cfg.normalize(); err != nil {
+			emitEvent("done", map[string]any{"run": id, "error": err.Error()})
+			return -1
+		}
+
+		runMu.Lock()
+		r, ok := runMap[id]
+		if !ok {
+			runMu.Unlock()
+			emitEvent("done", map[string]any{"run": id, "error": fmt.Sprintf("no such run: %d", id)})
+			return -1
+		}
+		r.mu.Lock()
+		r.gen++
+		r.cancel()
+		r.mu.Unlock()
+		ctx, cancel := context.WithCancel(context.Background())
+		r.cancel = cancel
+		runMu.Unlock()
+
+		go driveCompact(id, ctx, r, cfg, instructions)
 		return id
 	})
 }
@@ -635,6 +737,7 @@ func main() {
 	n.Set("unregisterTool", unregisterToolJS())
 	n.Set("startRun", startRunJS())
 	n.Set("send", sendJS())
+	n.Set("compact", compactJS())
 	n.Set("cancel", cancelRunJS())
 	n.Set("sessionMessages", sessionMessagesJS())
 	n.Set("usage", usageJS())

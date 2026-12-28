@@ -21,7 +21,11 @@ type fileCompleter struct{}
 // expands to the home directory), and exit/quit for a first word.
 func (fileCompleter) Complete(token string, first bool) []string {
 	// First word: built-in commands (falling through to file completion
-	// when none apply).
+	// when none apply). Require len(token) >= 2 for "/compact" so typing
+	// "/" still completes root filesystem paths.
+	if first && len(token) >= 2 && strings.HasPrefix("/compact", token) && token != "/compact" {
+		return []string{"/compact"[len(token):]}
+	}
 	if first && token != "" && !strings.Contains(token, "/") {
 		var cands []string
 		for _, cmd := range []string{"exit", "quit"} {

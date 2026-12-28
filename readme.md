@@ -7,21 +7,45 @@ go run cmd/nemo/main.go --config "$(cat ~/.nemo/config.json)" --task "read table
 ## Config
 
 `--config` takes a path to a JSON file or the JSON text itself. The typed
-fields are `base_url`, `model`, `api_key`, `temperature`, `max_tokens` and
-`system_prompt`; everything else the endpoint accepts goes into `extra`,
-whose keys are merged verbatim into the top level of the request body:
+fields are `base_url`, `model`, `api_key`, `temperature`, `max_tokens`,
+`context_window`, `compaction` and `system_prompt`; everything else the
+endpoint accepts goes into `extra`, whose keys are merged verbatim into the
+top level of the request body:
 
 ```json
 {
   "base_url": "https://openrouter.ai/api/v1",
   "model": "google/gemini-4-neon",
   "api_key": "...",
+  "context_window": 1000000,
+  "compaction": {
+    "enabled": true,
+    "reserve_tokens": 16384,
+    "keep_recent_tokens": 20000,
+    "summary_max_tokens": 0,
+    "model": ""
+  },
   "extra": {
     "reasoning": { "effort": "xhigh" },
     "provider": { "order": ["Google"] }
   }
 }
 ```
+
+### Context compaction
+
+Context compaction is enabled by default. When `context_window` is unset it
+assumes `1000000` tokens (and always listens for provider context-overflow
+errors so models with smaller windows still compact and retry automatically).
+Older turns are summarized into a structured handoff while keeping recent
+messages (`keep_recent_tokens`, default `20000`) verbatim and preserving
+tracked `<read-files>` / `<modified-files>`. Set `"compaction": {"enabled": false}`
+to disable compaction, `"summary_max_tokens"` to cap the summary reply (`0`
+omits `max_tokens`, matching `max_tokens`), or `"model"` to run summarization
+on a different model.
+
+Send `/compact` (or `/compact <focus instructions>`) from any prompt surface
+(TUI, plain REPL, remote web UI, or WASM) to compact the session manually.
 
 `extra` is provider-specific and passed through unread — the same config
 key means nothing to a different endpoint, which rejects or ignores it on

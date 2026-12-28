@@ -105,6 +105,24 @@ const server = createServer((req, res) => {
 			return;
 		}
 
+		// /compact-ep: answers normal turns with "reply", and summarization
+		// requests (no tools) with a structured summary.
+		if (req.url.startsWith("/compact-ep")) {
+			const parsed = JSON.parse(body);
+			if (!parsed.tools) {
+				sse(res, [
+					{ choices: [{ delta: { content: "## Goal\nCompacted in wasm" } }] },
+					{ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 8, completion_tokens: 4 } },
+				]);
+				return;
+			}
+			sse(res, [
+				{ choices: [{ delta: { content: "reply" } }] },
+				{ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } },
+			]);
+			return;
+		}
+
 		res.writeHead(404).end();
 	});
 });
@@ -295,6 +313,25 @@ function echoKeys(body) {
 	check("supersede: retired turn went quiet", runEvents(id).filter(e => e.kind === "done").every(e => e.usage));
 }
 
+// --- test 7b: compaction via send("/compact") and raw api.compact() -------
+{
+	const ccfg = { endpoint: base + "/compact-ep", model: "m", api_key: "k" };
+	const { id: cid } = await turn(ccfg, "turn one");
+	api.send(cid, JSON.stringify(ccfg), "/compact focus on wasm");
+	const cd = await doneEvent(cid, 2);
+	const csys = runEvents(cid).filter(e => e.kind === "system").map(e => e.message).join("\n");
+	const chist = JSON.parse(api.sessionMessages(cid));
+	check("compact via send(/compact): done ok", cd.error === "");
+	check("compact via send(/compact): system notice emitted", /compacted/.test(csys));
+	check("compact via send(/compact): summary stored in history",
+		chist.some(m => m.role === "user" && /Compacted in wasm/.test(m.content)));
+
+	// Raw api.compact() immediately after with no new messages -> skipped.
+	api.compact(cid, JSON.stringify(ccfg), "");
+	const cd2 = await doneEvent(cid, 3);
+	check("raw compact() twice: skipped", cd2.error === "" && cd2.skipped === true);
+}
+
 // --- test 8: nemo.js promise wrapper (the browser front end) --------------
 {
 	await import("./nemo.js");
@@ -348,6 +385,20 @@ function echoKeys(body) {
 	// A rejected send() must not clobber the run's previous valid config.
 	const afterBad = await run.send("still works");
 	check("wrapper: send() preserves prior config after rejection", afterBad.error === "");
+
+	// Wrapper run.compact() and /compact via run.send().
+	const ccfg = { endpoint: base + "/compact-ep", model: "m", api_key: "k" };
+	const wrun = nemo.run(ccfg, "wrapper turn");
+	const wsys = [];
+	wrun.onSystem(ev => wsys.push(ev.message));
+	await wrun.done;
+	const wd = await wrun.compact("keep everything");
+	check("wrapper: run.compact() resolves done ok", wd.error === "" && wd.skipped === false);
+	check("wrapper: run.compact() emits system notice", wsys.some(m => /compacted/.test(m)));
+	check("wrapper: run.compact() updated history",
+		wrun.history().some(m => m.role === "user" && /Compacted in wasm/.test(m.content)));
+	const wd2 = await wrun.compact("");
+	check("wrapper: run.compact() twice skips", wd2.error === "" && wd2.skipped === true);
 }
 
 // --- wrap up --------------------------------------------------------------

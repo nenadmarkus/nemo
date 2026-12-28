@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2616,4 +2617,783 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// ---------------------------------------------------------------------------
+// Context compaction tests.
+// ---------------------------------------------------------------------------
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestLLMCallStreamAPIErrorRetryPolicy(t *testing.T) {
+	// 400 and 413 must fail fast in 1 attempt with *APIError carrying status + body.
+	for _, code := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge} {
+		var hits int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&hits, 1)
+			http.Error(w, "prompt is too long: body detail", code)
+		}))
+		defer srv.Close()
+
+		_, err := llmCallStream(context.Background(), srv.URL, "k", map[string]any{"model": "m", "messages": []any{}}, nil, nil, nil)
+		if err == nil {
+			t.Fatalf("status %d: expected error", code)
+		}
+		if got := atomic.LoadInt32(&hits); got != 1 {
+			t.Errorf("status %d: attempts = %d, want 1 (no retries on non-429 4xx)", code, got)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("status %d: err = %T, want *APIError", code, err)
+		}
+		if apiErr.StatusCode != code || !strings.Contains(apiErr.Body, "body detail") || !strings.Contains(err.Error(), "body detail") {
+			t.Errorf("status %d: apiErr = %+v, Error() = %q", code, apiErr, err.Error())
+		}
+	}
+
+	// 429 and 500 still retry up to maxRetries and surface *APIError when exhausted.
+	// Use Retry-After: 0 so the test runs instantaneously.
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+		var hits int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&hits, 1)
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "temporary overload", code)
+		}))
+		defer srv.Close()
+
+		_, err := llmCallStream(context.Background(), srv.URL, "k", map[string]any{"model": "m", "messages": []any{}}, nil, nil, nil)
+		if err == nil {
+			t.Fatalf("status %d: expected error", code)
+		}
+		if got := atomic.LoadInt32(&hits); got != int32(maxRetries+1) {
+			t.Errorf("status %d: attempts = %d, want %d", code, got, maxRetries+1)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != code || !strings.Contains(apiErr.Body, "temporary overload") {
+			t.Errorf("status %d: got %v (%T), want *APIError with status and body", code, err, err)
+		}
+	}
+}
+
+func TestCompactionClamping(t *testing.T) {
+	cases := []struct {
+		name          string
+		window        int
+		wantWindow    int
+		wantReserve   int
+		wantKeep      int
+		wantThreshold int64
+	}{
+		{"default unset", 0, DefaultContextWindow, DefaultCompactionReserve, DefaultCompactionKeepRecent, DefaultContextWindow - DefaultCompactionReserve},
+		{"small 8192", 8192, 8192, 2048, 3072, 6144},
+		{"tiny 4", 4, 4, 1, 1, 3},
+		{"minimal 1", 1, 1, 0, 0, 1},
+	}
+	for _, tc := range cases {
+		ag := &Agent{ContextWindow: tc.window}
+		if got := ag.effectiveContextWindow(); got != tc.wantWindow {
+			t.Errorf("%s: window = %d, want %d", tc.name, got, tc.wantWindow)
+		}
+		if got := ag.effectiveReserveTokens(); got != tc.wantReserve {
+			t.Errorf("%s: reserve = %d, want %d", tc.name, got, tc.wantReserve)
+		}
+		if got := ag.effectiveKeepRecentTokens(); got != tc.wantKeep {
+			t.Errorf("%s: keep = %d, want %d", tc.name, got, tc.wantKeep)
+		}
+		if got := ag.compactionThreshold(); got != tc.wantThreshold || got <= 0 {
+			t.Errorf("%s: threshold = %d, want %d (>0)", tc.name, got, tc.wantThreshold)
+		}
+	}
+}
+
+func TestIsContextOverflow(t *testing.T) {
+	longPad := strings.Repeat("x", 1500)
+	cases := []struct {
+		name         string
+		err          error
+		finishReason string
+		usage        Usage
+		msgEmpty     bool
+		window       int
+		want         bool
+	}{
+		{"openai context_length_exceeded", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: `{"error":{"code":"context_length_exceeded"}}`}, "", Usage{}, false, 100000, true},
+		{"openai max context mixed case", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "This model's MAXIMUM CONTEXT LENGTH is 128000"}, "", Usage{}, false, 100000, true},
+		{"anthropic prompt too long", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "Prompt is too long: 210000 tokens"}, "", Usage{}, false, 100000, true},
+		{"openrouter exceeds maximum", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "Input length 200000 exceeds the maximum context"}, "", Usage{}, false, 100000, true},
+		{"gemini token count exceeds", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "The input token count (1200000) exceeds the maximum number of tokens"}, "", Usage{}, false, 100000, true},
+		{"llamacpp available context", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "the request exceeds the available context size"}, "", Usage{}, false, 100000, true},
+		{"http 413 status", &APIError{StatusCode: 413, Status: "413 Payload Too Large", Body: "too big"}, "", Usage{}, false, 100000, true},
+		{"match past 1024 byte truncation in APIError.Body", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: longPad + " prompt is too long"}, "", Usage{}, false, 100000, true},
+		{"silent overflow", nil, "length", Usage{PromptTokens: 100000, CompletionTokens: 0}, true, 100000, true},
+		{"silent overflow ignored when content present", nil, "length", Usage{PromptTokens: 100000, CompletionTokens: 0}, false, 100000, false},
+		{"http 429 never overflow", &APIError{StatusCode: 429, Status: "429 Too Many Requests", Body: "prompt is too long"}, "", Usage{}, false, 100000, false},
+		{"throttle too many tokens wait", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "Too many tokens, please wait before retrying"}, "", Usage{}, false, 100000, false},
+		{"throttle multiline wait", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "Too many tokens\nplease wait and retry"}, "", Usage{}, false, 100000, false},
+		{"tokens per minute rate limit", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "Rate limit exceeded: tokens per minute"}, "", Usage{}, false, 100000, false},
+		{"quota exceeded", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "Quota exceeded for project"}, "", Usage{}, false, 100000, false},
+		{"benign 400", &APIError{StatusCode: 400, Status: "400 Bad Request", Body: "invalid JSON in request"}, "", Usage{}, false, 100000, false},
+	}
+	for _, tc := range cases {
+		if got := isContextOverflow(tc.err, tc.finishReason, tc.usage, tc.msgEmpty, tc.window); got != tc.want {
+			t.Errorf("%s: isContextOverflow = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestEstimateContextTokens(t *testing.T) {
+	var nilSess *Session
+	if got := nilSess.EstimateContextTokens(); got != 0 {
+		t.Errorf("nil session tokens = %d, want 0", got)
+	}
+
+	// Base64 image part must count as fixed compactionImageTokens, not len(url)/4.
+	hugeBase64 := "data:image/webp;base64," + strings.Repeat("A", 400_000)
+	s := &Session{Messages: []map[string]any{
+		{"role": "user", "content": strings.Repeat("a", 400)}, // 4 + 100 = 104
+		{"role": "assistant", "tool_calls": []any{
+			map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"a.png"}`}},
+		}}, // 4 + ceil(20/4) = 9
+		{"role": "tool", "tool_call_id": "c1", "content": []any{
+			map[string]any{"type": "text", "text": "a.png: image"}, // 12 -> 3
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": hugeBase64}}, // 1200
+		}}, // 4 + 3 + 1200 = 1207
+	}}
+	est := s.EstimateContextTokens()
+	if est != 104+9+1207 {
+		t.Errorf("estimate with image = %d, want %d (base64 must not inflate)", est, 104+9+1207)
+	}
+
+	// Hybrid baseline: LastContextTokens + trailing messages only.
+	s.LastContextTokens = 5000
+	s.LastUsageMsgCount = 2
+	if got := s.EstimateContextTokens(); got != 5000+1207 {
+		t.Errorf("hybrid estimate = %d, want %d", got, 5000+1207)
+	}
+}
+
+func TestParseCompactCommand(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantOK   bool
+		wantInst string
+	}{
+		{"/compact", true, ""},
+		{"  /compact  ", true, ""},
+		{"/compact focus on auth", true, "focus on auth"},
+		{"/compact\tkeep SQL schema", true, "keep SQL schema"},
+		{"/compact\nline two", true, "line two"},
+		{"/compact/file.go", false, ""},
+		{"/compactfoo", false, ""},
+		{"/compaction", false, ""},
+		{"please /compact", false, ""},
+	}
+	for _, tc := range cases {
+		inst, ok := parseCompactCommand(tc.in)
+		if ok != tc.wantOK || inst != tc.wantInst {
+			t.Errorf("parseCompactCommand(%q) = (%q, %v), want (%q, %v)", tc.in, inst, ok, tc.wantInst, tc.wantOK)
+		}
+	}
+}
+
+func TestPlanCompactionCutPointsAndKeepZero(t *testing.T) {
+	// Never cut on a tool message; keep=0 crossing on a trailing tool must pick
+	// the preceding assistant(tool_calls), keeping the tool batch atomically.
+	s := &Session{Messages: []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "turn 1"},
+		{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"a.go"}`}}}},
+		{"role": "tool", "tool_call_id": "c1", "content": "file contents"},
+	}}
+	plan := planCompaction(s, 0, false)
+	if plan == nil {
+		t.Fatal("expected split-turn plan for keep=0 on trailing tool")
+	}
+	if plan.systemMsg == nil || plan.systemMsg["content"] != "sys" {
+		t.Errorf("systemMsg not preserved: %#v", plan.systemMsg)
+	}
+	if !plan.isSplitTurn {
+		t.Errorf("expected isSplitTurn=true, got false")
+	}
+	if len(plan.keptMsgs) != 2 || plan.keptMsgs[0]["role"] != "assistant" || plan.keptMsgs[1]["role"] != "tool" {
+		t.Errorf("keptMsgs = %#v, want [assistant, tool]", plan.keptMsgs)
+	}
+	if len(plan.turnPrefixMsgs) != 1 || plan.turnPrefixMsgs[0]["content"] != "turn 1" {
+		t.Errorf("turnPrefixMsgs = %#v, want [turn 1]", plan.turnPrefixMsgs)
+	}
+
+	// Lone user message must never be dropped when allowFullCompact is false.
+	solo := &Session{Messages: []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": strings.Repeat("x", 1000)},
+	}}
+	if got := planCompaction(solo, 0, false); got != nil {
+		t.Errorf("lone user with keep=0, allowFullCompact=false should return nil, got %+v", got)
+	}
+
+	// After a prior split-turn compaction (no user message before cutIdx),
+	// split-turn fallback sets turnStartIdx = historyStart.
+	priorSplit := &Session{Messages: []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": compactionSummaryPrefix + "prev" + compactionSummarySuffix},
+		{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"a.go"}`}}}},
+		{"role": "tool", "tool_call_id": "c1", "content": strings.Repeat("a", 400)},
+		{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"b.go"}`}}}},
+		{"role": "tool", "tool_call_id": "c2", "content": strings.Repeat("b", 400)},
+	}}
+	p2 := planCompaction(priorSplit, 50, false)
+	if p2 == nil || !p2.isSplitTurn || len(p2.historyMsgs) != 0 || len(p2.turnPrefixMsgs) != 2 || len(p2.keptMsgs) != 2 {
+		t.Fatalf("prior-split plan = %+v, want isSplitTurn=true, history=0, prefix=2, kept=2", p2)
+	}
+}
+
+func TestSerializeMessagesAndFileOps(t *testing.T) {
+	// Oversized tool-call argument, oversized tool result, image part, reasoning_details.
+	msgs := []map[string]any{
+		{"role": "user", "content": "please edit"},
+		{
+			"role":              "assistant",
+			"content":           "working",
+			"reasoning_details": []any{map[string]any{"type": "reasoning.text", "text": "secret cot"}},
+			"tool_calls": []any{
+				map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"keep_read.go"}`}},
+				map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"edited.go"}`}},
+				map[string]any{"id": "c3", "type": "function", "function": map[string]any{"name": "write", "arguments": `{"path":"edited.go","content":"` + strings.Repeat("Z", 10_000) + `"}`}},
+			},
+		},
+		{"role": "tool", "tool_call_id": "c1", "content": []any{
+			map[string]any{"type": "text", "text": strings.Repeat("R", 20_000)},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AAAA"}},
+		}},
+	}
+	out := serializeMessages(msgs, 50_000)
+	if strings.Contains(out, "secret cot") {
+		t.Errorf("reasoning_details leaked into transcript")
+	}
+	if strings.Contains(out, "data:image/png") || !strings.Contains(out, "[image omitted]") {
+		t.Errorf("image not replaced in transcript: %q", out)
+	}
+	if len(out) > 12_000 {
+		t.Errorf("per-item caps did not bound transcript length: %d", len(out))
+	}
+
+	// Single oversized line hard-truncated under tight maxBytes.
+	single := []map[string]any{{"role": "user", "content": strings.Repeat("X", 5000)}}
+	tight := serializeMessages(single, 120)
+	if len(tight) > 120 {
+		t.Errorf("tight serialize length = %d, want <= 120", len(tight))
+	}
+
+	// File ops: merges with prev, moves edited.go out of readOnly into modified.
+	prev := CompactionState{ReadFiles: []string{"old_read.go", "edited.go"}, ModifiedFiles: []string{"old_mod.go"}}
+	ro, mod := extractFileOps(msgs, prev)
+	wantRO := []string{"keep_read.go", "old_read.go"}
+	wantMod := []string{"edited.go", "old_mod.go"}
+	if !reflect.DeepEqual(ro, wantRO) {
+		t.Errorf("readOnly = %v, want %v", ro, wantRO)
+	}
+	if !reflect.DeepEqual(mod, wantMod) {
+		t.Errorf("modified = %v, want %v", mod, wantMod)
+	}
+}
+
+func TestSessionCheckpointRollbackAndFinalAnswer(t *testing.T) {
+	s := &Session{
+		Messages: []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": "u1"},
+			{"role": "assistant", "content": "a1"},
+		},
+		LastContextTokens: 123,
+		LastUsageMsgCount: 3,
+		Compaction: CompactionState{
+			Summary:        "sum",
+			ReadFiles:      []string{"r1.go"},
+			ModifiedFiles:  []string{"m1.go"},
+			Count:          1,
+			PostCompactLen: 3,
+		},
+	}
+	cp := s.Checkpoint()
+
+	// Mutate backing slices and shrink + reappend (simulating mid-turn compaction + new msg).
+	s.Compaction.ReadFiles[0] = "mutated.go"
+	s.Compaction.ModifiedFiles[0] = "mutated_mod.go"
+	s.Messages = s.Messages[:1]
+	s.Messages = append(s.Messages, map[string]any{"role": "user", "content": "replacement"})
+	s.Usage.add(Usage{PromptTokens: 50, CompletionTokens: 10})
+
+	// First rollback.
+	s.Rollback(cp)
+	if len(s.Messages) != 3 || s.Messages[1]["content"] != "u1" || s.Messages[2]["content"] != "a1" {
+		t.Fatalf("after rollback 1, messages = %#v", s.Messages)
+	}
+	if s.Compaction.ReadFiles[0] != "r1.go" || s.Compaction.ModifiedFiles[0] != "m1.go" {
+		t.Fatalf("checkpoint did not deep-copy file lists: %+v", s.Compaction)
+	}
+	if s.Usage.PromptTokens != 50 {
+		t.Errorf("Usage should remain cumulative after rollback: %+v", s.Usage)
+	}
+
+	// Mutate again and reuse the same checkpoint a second time.
+	s.Messages = nil
+	s.Compaction.ReadFiles[0] = "mutated2.go"
+	s.Rollback(cp)
+	if len(s.Messages) != 3 || s.Compaction.ReadFiles[0] != "r1.go" {
+		t.Fatalf("checkpoint not reusable: msgs=%d read=%v", len(s.Messages), s.Compaction.ReadFiles)
+	}
+
+	// FinalAnswer skips synthetic compaction ack.
+	compactedOnly := &Session{Messages: []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": compactionSummaryPrefix + "## Goal\nfoo" + compactionSummarySuffix},
+		{"role": "assistant", "content": compactionAckContent},
+	}}
+	if got := compactedOnly.FinalAnswer(); got != "" {
+		t.Errorf("FinalAnswer on compacted-only session = %q, want empty", got)
+	}
+}
+
+func TestCompactRequestShapeAtomicityAndSkipRules(t *testing.T) {
+	// Nil session and nil onSystem are safe.
+	ag := &Agent{Endpoint: "http://127.0.0.1:0", APIKey: "k", Model: "m"}
+	res, err := ag.Compact(context.Background(), nil, "", nil)
+	if err != nil || !res.Skipped {
+		t.Fatalf("Compact(nil) = (%+v, %v), want Skipped=true, nil", res, err)
+	}
+
+	// Verify request shape: no tools/tool_choice, max_tokens omitted when
+	// SummaryMaxTokens==0 even if Agent.MaxTokens>0, Extra forwarded, Model override honored.
+	var gotReq map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nSummarized\"}}]}\n\n"+
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	ag = &Agent{
+		Endpoint:  srv.URL,
+		APIKey:    "k",
+		Model:     "main-model",
+		MaxTokens: 512, // must NOT be inherited when SummaryMaxTokens == 0
+		Extra:     map[string]any{"provider": map[string]any{"order": []string{"Google"}}},
+		Compaction: CompactionConfig{
+			Model:            "summary-model",
+			KeepRecentTokens: 25,
+		},
+	}
+	s := &Session{Messages: []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": strings.Repeat("old user ", 40)},
+		{"role": "assistant", "tool_calls": []any{
+			map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"old.go"}`}},
+		}},
+		{"role": "tool", "tool_call_id": "c1", "content": "old body"},
+		{"role": "user", "content": "recent question"},
+		{"role": "assistant", "tool_calls": []any{
+			map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "write", "arguments": `{"path":"kept_only.go","content":"x"}`}},
+		}},
+		{"role": "tool", "tool_call_id": "c2", "content": "ok"},
+	}}
+
+	res, err = ag.Compact(context.Background(), s, "focus on old.go", nil)
+	if err != nil || res.Skipped {
+		t.Fatalf("Compact = (%+v, %v), want success", res, err)
+	}
+	if gotReq["model"] != "summary-model" {
+		t.Errorf("summary model = %v, want summary-model", gotReq["model"])
+	}
+	if _, has := gotReq["tools"]; has {
+		t.Errorf("summary request must omit tools")
+	}
+	if _, has := gotReq["tool_choice"]; has {
+		t.Errorf("summary request must omit tool_choice")
+	}
+	if _, has := gotReq["max_tokens"]; has {
+		t.Errorf("summary request must omit max_tokens when SummaryMaxTokens==0 (even with Agent.MaxTokens>0)")
+	}
+	if gotReq["provider"] == nil {
+		t.Errorf("summary request dropped Extra.provider")
+	}
+	// Summary must include old.go from compacted msgs, NOT kept_only.go from keptMsgs.
+	if !strings.Contains(res.Summary, "old.go") || strings.Contains(res.Summary, "kept_only.go") {
+		t.Errorf("file tracking mismatch: %q", res.Summary)
+	}
+	// kept[0] is "user" -> synthetic assistant ack must be inserted.
+	if len(s.Messages) < 4 || !isCompactionSummaryMessage(s.Messages[1]) || !isCompactionAckAt(s.Messages, 2) || s.Messages[3]["role"] != "user" {
+		t.Fatalf("unexpected rewritten messages: %#v", s.Messages)
+	}
+	if s.Usage.PromptTokens != 40 || s.Usage.CompletionTokens != 10 {
+		t.Errorf("summary usage not added: %+v", s.Usage)
+	}
+
+	// Second /compact with no new messages (even with new instructions) -> Skipped=true, 0 LLM calls.
+	gotReq = nil
+	res2, err := ag.Compact(context.Background(), s, "new focus", nil)
+	if err != nil || !res2.Skipped || res2.TokensBefore != 0 || res2.CompactedMsgs != 0 {
+		t.Fatalf("second compact = (%+v, %v), want zero-valued Skipped=true", res2, err)
+	}
+	if gotReq != nil {
+		t.Errorf("skipped compact made an LLM call")
+	}
+
+	// SummaryMaxTokens > 0 is sent on the request; summary failure leaves session untouched.
+	var gotMaxTokens float64
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotMaxTokens, _ = req["max_tokens"].(float64)
+		http.Error(w, "bad summary", http.StatusBadRequest)
+	}))
+	defer failSrv.Close()
+
+	s.Messages = append(s.Messages, map[string]any{"role": "user", "content": "brand new message"})
+	beforeLen := len(s.Messages)
+	beforeCount := s.Compaction.Count
+	ag.Endpoint = failSrv.URL
+	ag.Compaction.SummaryMaxTokens = 2048
+	if _, err := ag.Compact(context.Background(), s, "", nil); err == nil {
+		t.Fatal("expected summary error")
+	}
+	if gotMaxTokens != 2048 {
+		t.Errorf("max_tokens = %v, want 2048", gotMaxTokens)
+	}
+	if len(s.Messages) != beforeLen || s.Compaction.Count != beforeCount {
+		t.Errorf("failed compact mutated session: len=%d (want %d), count=%d (want %d)",
+			len(s.Messages), beforeLen, s.Compaction.Count, beforeCount)
+	}
+}
+
+func TestSplitTurnCompactionMergeAndIterative(t *testing.T) {
+	var prompts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		msgs := req["messages"].([]any)
+		prompts = append(prompts, msgs[1].(map[string]any)["content"].(string))
+		reply := "## Goal\nHistory summary"
+		if strings.Contains(prompts[len(prompts)-1], "split mid-turn") {
+			reply = "### Original Request\nMid-turn prefix"
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n"+
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n", reply)
+	}))
+	defer srv.Close()
+
+	ag := &Agent{
+		Endpoint:   srv.URL,
+		APIKey:     "k",
+		Model:      "m",
+		Compaction: CompactionConfig{KeepRecentTokens: 40},
+	}
+	s := &Session{Messages: []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "old turn"},
+		{"role": "assistant", "content": "old reply"},
+		{"role": "user", "content": "long turn start"},
+		{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"a.go"}`}}}},
+		{"role": "tool", "tool_call_id": "c1", "content": strings.Repeat("x", 200)},
+		{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "edit", "arguments": `{"path":"b.go"}`}}}},
+		{"role": "tool", "tool_call_id": "c2", "content": strings.Repeat("y", 200)},
+	}}
+
+	res, err := ag.Compact(context.Background(), s, "keep b.go", nil)
+	if err != nil || res.Skipped {
+		t.Fatalf("split compact = (%+v, %v)", res, err)
+	}
+	if len(prompts) != 2 {
+		t.Fatalf("split turn with history expected 2 summary calls, got %d", len(prompts))
+	}
+	if !strings.Contains(prompts[0], "<additional-focus>") || !strings.Contains(prompts[1], "<additional-focus>") {
+		t.Errorf("additional focus missing from split-turn calls")
+	}
+	if !strings.Contains(res.Summary, "## Current Turn Context") || strings.Count(res.Summary, "<read-files>") != 1 {
+		t.Errorf("unexpected merged split-turn summary:\n%s", res.Summary)
+	}
+	// kept[0] is assistant -> NO synthetic ack inserted.
+	if isCompactionAckAt(s.Messages, 2) || s.Messages[2]["role"] != "assistant" {
+		t.Fatalf("split turn kept assistant should not have synthetic ack: %#v", s.Messages)
+	}
+	if s.Usage.PromptTokens != 20 {
+		t.Errorf("both split-turn calls should add usage: got %+v", s.Usage)
+	}
+
+	// Second iterative compaction: passes <previous-summary> and merges file ops.
+	prompts = nil
+	s.Messages = append(s.Messages,
+		map[string]any{"role": "user", "content": "follow up"},
+		map[string]any{"role": "assistant", "content": "done"},
+	)
+	res2, err := ag.Compact(context.Background(), s, "", nil)
+	if err != nil || res2.Skipped {
+		t.Fatalf("iterative compact = (%+v, %v)", res2, err)
+	}
+	if len(prompts) == 0 || !strings.Contains(prompts[0], "<previous-summary>") {
+		t.Errorf("iterative compact missing <previous-summary>: %v", prompts)
+	}
+	if !strings.Contains(res2.Summary, "a.go") || !strings.Contains(res2.Summary, "b.go") {
+		t.Errorf("iterative compact dropped tracked files:\n%s", res2.Summary)
+	}
+}
+
+func TestAgentRunProactiveReactiveSilentOverflowAndSlashCompact(t *testing.T) {
+	// 1. Proactive mid-turn threshold compaction inside a tool loop.
+	t.Run("proactive mid-turn", func(t *testing.T) {
+		var reqCount int
+		var sawSummary bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount++
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "text/event-stream")
+			// Summarization call has no tools.
+			if _, hasTools := req["tools"]; !hasTools {
+				sawSummary = true
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nCompacted\"}}]}\n\n"+
+					"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+				return
+			}
+			msgs := req["messages"].([]any)
+			hasTool := false
+			for _, m := range msgs {
+				if m.(map[string]any)["role"] == "tool" {
+					hasTool = true
+				}
+			}
+			if !hasTool {
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"big\",\"arguments\":\"{}\"}}]}}]}\n\n"+
+					"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n")
+				return
+			}
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"all done\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		ag := &Agent{
+			Endpoint:      srv.URL,
+			APIKey:        "k",
+			Model:         "m",
+			ContextWindow: 400,
+			Compaction:    CompactionConfig{ReserveTokens: 50, KeepRecentTokens: 50},
+			Tools: []Tool{{
+				Name:    "big",
+				Handler: func(ctx context.Context, args map[string]any) (string, error) { return strings.Repeat("B", 2000), nil },
+			}},
+		}
+		s := NewSession()
+		// Seed a prior turn so there's history before the big tool turn.
+		s.Messages = []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": "earlier"},
+			{"role": "assistant", "content": "earlier reply"},
+		}
+		if err := ag.Run(context.Background(), s, "run big tool", nil, nil, nil, nil, nil); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if !sawSummary || s.Compaction.Count != 1 {
+			t.Fatalf("expected proactive mid-turn compaction: sawSummary=%v count=%d reqCount=%d", sawSummary, s.Compaction.Count, reqCount)
+		}
+	})
+
+	// 2. Reactive 400 overflow -> compact -> retry succeeds, no double compaction.
+	t.Run("reactive 400 overflow no double compact", func(t *testing.T) {
+		var mainCalls, summaryCalls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if _, hasTools := req["tools"]; !hasTools {
+				summaryCalls++
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nRecovered\"}}]}\n\n"+
+					"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+				return
+			}
+			mainCalls++
+			if mainCalls == 1 {
+				http.Error(w, `{"error":{"message":"prompt is too long"}}`, http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"recovered ok\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		ag := &Agent{
+			Endpoint:      srv.URL,
+			APIKey:        "k",
+			Model:         "m",
+			ContextWindow: 1000, // threshold 750; seed below threshold so proactive doesn't fire first
+			Compaction:    CompactionConfig{KeepRecentTokens: 100},
+		}
+		s := &Session{Messages: []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": strings.Repeat("a", 400)},
+			{"role": "assistant", "content": strings.Repeat("b", 400)},
+		}}
+		if err := ag.Run(context.Background(), s, "next", nil, nil, nil, nil, nil); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if mainCalls != 2 || summaryCalls != 1 {
+			t.Errorf("mainCalls=%d summaryCalls=%d, want 2 and 1", mainCalls, summaryCalls)
+		}
+		if s.FinalAnswer() != "recovered ok" {
+			t.Errorf("FinalAnswer = %q, want recovered ok", s.FinalAnswer())
+		}
+	})
+
+	// 3. Silent overflow -> compact -> retry succeeds without triggering empty-reply nudge.
+	t.Run("silent overflow no nudge", func(t *testing.T) {
+		var mainCalls, summaryCalls int
+		var notices []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if _, hasTools := req["tools"]; !hasTools {
+				summaryCalls++
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nSilent recovered\"}}]}\n\n"+
+					"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+				return
+			}
+			mainCalls++
+			if mainCalls == 1 {
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n")
+				return
+			}
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"after silent\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		ag := &Agent{Endpoint: srv.URL, APIKey: "k", Model: "m", ContextWindow: 1000, Compaction: CompactionConfig{KeepRecentTokens: 100}}
+		s := &Session{Messages: []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": strings.Repeat("a", 300)},
+			{"role": "assistant", "content": strings.Repeat("b", 300)},
+		}}
+		err := ag.Run(context.Background(), s, "go", nil, nil, func(n string) { notices = append(notices, n) }, nil, nil)
+		if err != nil {
+			t.Fatalf("silent overflow Run failed: %v", err)
+		}
+		if mainCalls != 2 || summaryCalls != 1 {
+			t.Errorf("mainCalls=%d summaryCalls=%d, want 2 and 1", mainCalls, summaryCalls)
+		}
+		for _, n := range notices {
+			if strings.Contains(n, "nudging") {
+				t.Errorf("empty-reply nudge fired during silent overflow: %v", notices)
+			}
+		}
+	})
+
+	// 4. Mid-stream failure after tokens streamed must NOT trigger reactive compaction.
+	t.Run("mid-stream failure does not retry overflow", func(t *testing.T) {
+		var calls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "text/event-stream")
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+			chunk := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+			_, _ = fmt.Fprintf(buf, "%x\r\n%s\r\n", len(chunk), chunk)
+			_ = buf.Flush()
+			// Abrupt close mid-chunked-stream triggers stream read error after streamed==true.
+			_ = conn.Close()
+		}))
+		defer srv.Close()
+
+		ag := &Agent{Endpoint: srv.URL, APIKey: "k", Model: "m", ContextWindow: 1000}
+		s := &Session{Messages: []map[string]any{
+			{"role": "user", "content": "old"},
+			{"role": "assistant", "content": "old reply"},
+		}}
+		if err := ag.Run(context.Background(), s, "hi", nil, func(string) {}, nil, nil, nil); err == nil {
+			t.Fatal("expected stream read error")
+		}
+		if calls != 1 {
+			t.Errorf("calls = %d, want 1 (must not compact/retry after partial output)", calls)
+		}
+	})
+
+	// 5. Impossible-to-shrink single oversized message terminates after 1 attempt with 0 summary calls.
+	t.Run("impossible to shrink terminates", func(t *testing.T) {
+		var calls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			http.Error(w, "maximum context length exceeded", http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		ag := &Agent{Endpoint: srv.URL, APIKey: "k", Model: "m", ContextWindow: 100000}
+		s := NewSession()
+		err := ag.Run(context.Background(), s, strings.Repeat("huge ", 1000), nil, nil, nil, nil, nil)
+		if err == nil {
+			t.Fatal("expected overflow error")
+		}
+		if calls != 1 {
+			t.Errorf("calls = %d, want 1 (0 summarization calls when nothing can be cut)", calls)
+		}
+	})
+
+	// 6. /compact short-circuit, disabled flag, and non-matching paths.
+	t.Run("slash compact short-circuit and disabled", func(t *testing.T) {
+		var hits int
+		var lastPrompt string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			msgs := req["messages"].([]any)
+			lastPrompt, _ = msgs[len(msgs)-1].(map[string]any)["content"].(string)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nManual\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		// Disabled: emits notice, makes 0 LLM calls, does not add user message.
+		var notices []string
+		disabled := &Agent{Endpoint: srv.URL, APIKey: "k", Model: "m", Compaction: CompactionConfig{Enabled: boolPtr(false)}}
+		s := &Session{Messages: []map[string]any{{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}}}
+		if err := disabled.Run(context.Background(), s, "/compact", nil, nil, func(n string) { notices = append(notices, n) }, nil, nil); err != nil {
+			t.Fatalf("disabled /compact failed: %v", err)
+		}
+		if hits != 0 || len(s.Messages) != 2 || !contains(notices, "compaction is disabled") {
+			t.Errorf("disabled /compact: hits=%d msgs=%d notices=%v", hits, len(s.Messages), notices)
+		}
+
+		// Enabled: short-circuits, does not append "/compact ..." as a user message.
+		enabled := &Agent{Endpoint: srv.URL, APIKey: "k", Model: "m"}
+		if err := enabled.Run(context.Background(), s, "/compact focus on auth", nil, nil, nil, nil, nil); err != nil {
+			t.Fatalf("enabled /compact failed: %v", err)
+		}
+		if hits != 1 || !strings.Contains(lastPrompt, "focus on auth") {
+			t.Errorf("hits=%d lastPrompt=%q", hits, lastPrompt)
+		}
+		for _, m := range s.Messages {
+			if c, _ := m["content"].(string); strings.HasPrefix(c, "/compact") {
+				t.Errorf("/compact message leaked into session history: %q", c)
+			}
+		}
+
+		// Non-command "/compact/file.go" passes through as a normal user prompt.
+		if err := enabled.Run(context.Background(), s, "/compact/file.go", nil, nil, nil, nil, nil); err != nil {
+			t.Fatalf("path prompt failed: %v", err)
+		}
+		if hits != 2 || lastPrompt != "/compact/file.go" {
+			t.Errorf("path prompt did not pass through: hits=%d lastPrompt=%q", hits, lastPrompt)
+		}
+	})
 }
