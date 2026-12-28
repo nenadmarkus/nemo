@@ -181,3 +181,43 @@ docker run --rm --read-only --tmpfs /tmp:rw,exec,nosuid --cap-drop=ALL \
   --security-opt=no-new-privileges:true -v nemo-home:/home/nemo \
   --entrypoint chromium nemo --dump-dom 'data:text/html,<p>ok</p>'
 ```
+
+## Remote control
+
+`-serve host:port` starts a headless single-session HTTP/SSE server with an
+embedded text-only status page (`/`), SSE event stream (`/events`), and JSON
+commands (`POST /message`, `POST /cancel`). It cannot be combined with `-task`,
+`-output` or `-plain`.
+
+```
+nemo -config ~/.nemo/config.json -serve 127.0.0.1:8787
+```
+
+By default, nemo generates a random 32-byte bearer token (64 lowercase hex
+characters), prints it once to stdout after binding, and requires
+`Authorization: Bearer <token>` on every API request. The token lives only in
+memory and rotates on restart; query-string tokens are rejected.
+
+Pass `-no-auth` (only valid with `-serve`) to disable built-in authentication
+when an external boundary (SSH tunnel, authenticating TLS reverse proxy, or
+tailnet ACL) enforces access control. Because the agent runs shell commands,
+`-no-auth` emits a startup warning — including on loopback, where browser DNS
+rebinding can reach `127.0.0.1`.
+
+### Deployment notes
+
+- **TLS & reverse proxies**: nemo serves plain HTTP; terminate TLS at a reverse
+  proxy, Tailscale, or SSH tunnel. Disable proxy response buffering for
+  `/events` (nemo sends `X-Accel-Buffering: no` and 15-second SSE heartbeats),
+  set proxy read/idle timeouts above 15 seconds, preserve the original `Host`
+  header for cross-origin checks, and do not log the `Authorization` header.
+- **Containers**: a loopback listener (`127.0.0.1:8787`) inside a container is
+  not reachable via ordinary `-p` port publishing. Either run a sidecar/proxy
+  in the same network namespace, or bind an explicit non-loopback address inside
+  the container (`-serve 0.0.0.0:8787`) and publish only to host loopback
+  (`-p 127.0.0.1:8787:8787`), keeping the default bearer token enabled unless
+  the ingress enforces its own auth.
+- **Fixed v0 limits**: 60-minute turn deadline; 1 MiB request body cap; bounded
+  view (200 turns / 2 MiB; 1 MiB / 1024 items per turn); 4 MiB / 2048-event
+  replay and per-client buffers; at most 16 concurrent SSE streams.
+

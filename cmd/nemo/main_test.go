@@ -459,3 +459,31 @@ func TestTaskOutputFlag(t *testing.T) {
 		t.Errorf("writeFinalAnswer(dir) = %v, want error naming %s", err, workDir)
 	}
 }
+
+func TestValidateFlags(t *testing.T) {
+	if err := validateFlags("127.0.0.1:8787", false, "", "", false); err != nil {
+		t.Fatalf("valid -serve failed: %v", err)
+	}
+	if err := validateFlags("127.0.0.1:8787", true, "", "", false); err != nil {
+		t.Fatalf("valid -serve -no-auth failed: %v", err)
+	}
+	cases := []struct {
+		name              string
+		serve             string
+		noAuth            bool
+		task, output      string
+		plain             bool
+	}{
+		{"no-auth without serve", "", true, "", "", false},
+		{"serve with task", "127.0.0.1:8787", false, "hi", "", false},
+		{"serve with output", "127.0.0.1:8787", false, "hi", "out.md", false},
+		{"serve with plain", "127.0.0.1:8787", false, "", "", true},
+		{"bare port", ":8787", false, "", "", false},
+		{"url scheme", "http://127.0.0.1:8787", false, "", "", false},
+	}
+	for _, tc := range cases {
+		if err := validateFlags(tc.serve, tc.noAuth, tc.task, tc.output, tc.plain); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+}

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>nemo remote</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="title">nemo</div>
+    <div id="status" class="status">connecting…</div>
+  </header>
+
+  <section id="auth-box" class="auth-box hidden">
+    <form id="auth-form" autocomplete="off">
+      <label for="token-input">Bearer token</label>
+      <input id="token-input" type="password" placeholder="Paste startup token" required>
+      <button type="submit">Connect</button>
+    </form>
+    <p id="auth-msg" class="auth-msg"></p>
+  </section>
+
+  <div id="banner" class="banner hidden"></div>
+  <main id="transcript" class="transcript" aria-live="polite"></main>
+
+  <footer class="composer">
+    <form id="prompt-form">
+      <div id="input-pill">
+        <textarea id="prompt-input" rows="1" placeholder="Type message"></textarea>
+        <div class="actions">
+          <button id="send-btn" type="submit">Send</button>
+          <button id="cancel-btn" type="button" class="danger hidden">Cancel</button>
+        </div>
+      </div>
+    </form>
+    <div id="form-error" class="form-error hidden"></div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

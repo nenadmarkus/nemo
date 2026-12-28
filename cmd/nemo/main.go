@@ -45,6 +45,7 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"nemo"
+	"nemo/cmd/nemo/remote"
 	"nemo/cmd/nemo/tui"
 	"nemo/terminal"
 )
@@ -294,16 +295,38 @@ func writeFinalAnswer(path, answer string) error {
 	return nil
 }
 
+// validateFlags enforces mutually exclusive CLI mode flags before loading
+// config or starting a session.
+func validateFlags(serveAddr string, noAuth bool, task, outputPath string, plain bool) error {
+	if outputPath != "" && task == "" {
+		return fmt.Errorf("--output requires --task")
+	}
+	if noAuth && serveAddr == "" {
+		return fmt.Errorf("--no-auth requires --serve")
+	}
+	if serveAddr != "" {
+		if task != "" || outputPath != "" || plain {
+			return fmt.Errorf("--serve cannot be combined with --task, --output or --plain")
+		}
+		if err := remote.ValidateListenAddr(serveAddr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func main() {
 	configPath := flag.String("config", "", "path to a JSON config file, or the JSON config text itself")
 	task := flag.String("task", "", "one-shot mode: run a single instruction and exit; "+
 		"<string> is a path to an instruction file if it exists on disk, otherwise the instruction text itself")
 	outputPath := flag.String("output", "", "write only the final assistant answer to this file (requires -task)")
 	plain := flag.Bool("plain", false, "use the plain line-based REPL instead of the TUI")
+	serveAddr := flag.String("serve", "", "headless HTTP/SSE remote control listen address (host:port)")
+	noAuth := flag.Bool("no-auth", false, "disable built-in bearer token authentication (requires -serve)")
 	flag.Parse()
 
-	if *outputPath != "" && *task == "" {
-		fmt.Fprintln(os.Stderr, "error: --output requires --task")
+	if err := validateFlags(*serveAddr, *noAuth, *task, *outputPath, *plain); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 
@@ -314,6 +337,29 @@ func main() {
 	}
 
 	root := buildAgent(cfg)
+
+	if *serveAddr != "" {
+		var token string
+		if !*noAuth {
+			token, err = remote.GenerateToken()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				os.Exit(1)
+			}
+		}
+		srv, err := remote.NewServer(root, remote.ServerOptions{Token: token})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := srv.ListenAndServe(ctx, *serveAddr, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// TUI when stdin is a terminal (and not -plain/-task); the plain REPL
 	// below stays the fallback for non-tty use and other platforms.
