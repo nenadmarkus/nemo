@@ -42,8 +42,6 @@ func TestFileCompleterSuffixes(t *testing.T) {
 		{"ex", false, nil},                                      // not first word: files only
 		{"/c", true, []string{"ompact"}},                        // first-word /compact completion
 		{"/comp", true, []string{"act"}},                        // partial /compact completion
-		{"/compact", true, nil},                                 // already complete
-		{"/c", false, nil},                                      // not first word
 		{"z", false, nil},                                       // no match
 		{filepath.ToSlash(dir) + "/sr", false, []string{"c/"}},  // explicit path prefix
 	}
@@ -53,9 +51,24 @@ func TestFileCompleterSuffixes(t *testing.T) {
 		}
 	}
 
-	// Typing "/" alone must still complete root filesystem entries, not "/compact".
-	if got := c.Complete("/", true); reflect.DeepEqual(got, []string{"compact"}) {
-		t.Errorf("Complete(\"/\", true) shadowed root filesystem with /compact")
+	// Non-first-word "/c" and "/comp" must fall through to root filesystem
+	// completion (which varies by environment, e.g. /config.json or /cores),
+	// never offering the /compact command suffix.
+	for _, tc := range []struct {
+		token string
+		first bool
+		bad   string
+	}{
+		{"/c", false, "ompact"},
+		{"/comp", false, "act"},
+		{"/compact", true, ""},
+		{"/", true, "compact"},
+	} {
+		for _, cand := range c.Complete(tc.token, tc.first) {
+			if cand == tc.bad {
+				t.Errorf("Complete(%q, %v) unexpectedly offered %q", tc.token, tc.first, tc.bad)
+			}
+		}
 	}
 }
 
