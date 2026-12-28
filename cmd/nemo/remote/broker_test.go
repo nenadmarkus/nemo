@@ -692,4 +692,74 @@ func TestBrokerSlowClientOverflowAndShutdownDrain(t *testing.T) {
 		<-done
 		lateSent.Wait() // must not deadlock on closed actor inbox
 	})
+
+	t.Run("mid-turn session shrink rolls back cleanly and /compact runs via StartTurn", func(t *testing.T) {
+		var call int
+		runner := funcRunner{fn: func(
+			ctx context.Context, s *nemo.Session, msg string,
+			onR, onC, onS func(string),
+			onTS func(string, string, string),
+			onTE func(string, string, string, bool, string),
+		) error {
+			call++
+			switch call {
+			case 1:
+				s.Messages = append(s.Messages,
+					map[string]any{"role": "user", "content": "u1"},
+					map[string]any{"role": "assistant", "content": "a1"},
+					map[string]any{"role": "user", "content": "u2"},
+					map[string]any{"role": "assistant", "content": "a2"},
+				)
+				onC("seeded")
+				return nil
+			case 2:
+				// Simulate mid-turn compaction shrinking Messages, then failing.
+				s.Messages = []map[string]any{{"role": "user", "content": "shrunk"}}
+				return errors.New("boom after shrink")
+			default:
+				if msg != "/compact focus" {
+					return fmt.Errorf("unexpected msg %q", msg)
+				}
+				onS("compacted 4 messages")
+				return nil
+			}
+		}}
+		b, _ := NewBroker(runner, BrokerOptions{})
+		defer b.Shutdown(time.Second, 0)
+
+		c, _, _, _ := b.Subscribe(context.Background(), "")
+		defer b.Unsubscribe(c)
+
+		id1, _ := b.StartTurn(context.Background(), "seed")
+		_, end1 := waitTurnEnd(t, c, id1)
+		if end1.Status != TurnOK || !end1.InContext {
+			t.Fatalf("turn 1 = %+v", end1)
+		}
+
+		id2, _ := b.StartTurn(context.Background(), "shrink-and-fail")
+		_, end2 := waitTurnEnd(t, c, id2)
+		if end2.Status != TurnFailed || end2.InContext {
+			t.Fatalf("turn 2 = %+v", end2)
+		}
+		if got := len(b.session.Messages); got != 4 {
+			t.Fatalf("session length after shrink+rollback = %d, want 4", got)
+		}
+
+		id3, _ := b.StartTurn(context.Background(), "/compact focus")
+		evs, end3 := waitTurnEnd(t, c, id3)
+		if end3.Status != TurnOK {
+			t.Fatalf("/compact turn = %+v", end3)
+		}
+		sawSys := false
+		for _, ev := range evs {
+			if ev.Type == "system" {
+				if te, ok := ev.Payload.(TextEvent); ok && strings.Contains(te.Text, "compacted 4 messages") {
+					sawSys = true
+				}
+			}
+		}
+		if !sawSys {
+			t.Errorf("expected system event for /compact turn")
+		}
+	})
 }

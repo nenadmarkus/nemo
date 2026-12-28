@@ -40,6 +40,10 @@ func TestFileCompleterSuffixes(t *testing.T) {
 		{"", false, []string{"./", "../", "src/", "readme.md"}}, // empty token: cwd listing
 		{"ex", true, []string{"it"}},                            // first-word command
 		{"ex", false, nil},                                      // not first word: files only
+		{"/c", true, []string{"ompact"}},                        // first-word /compact completion
+		{"/comp", true, []string{"act"}},                        // partial /compact completion
+		{"/compact", true, nil},                                 // already complete
+		{"/c", false, nil},                                      // not first word
 		{"z", false, nil},                                       // no match
 		{filepath.ToSlash(dir) + "/sr", false, []string{"c/"}},  // explicit path prefix
 	}
@@ -47,6 +51,11 @@ func TestFileCompleterSuffixes(t *testing.T) {
 		if got := c.Complete(tt.token, tt.first); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("Complete(%q, %v) = %q, want %q", tt.token, tt.first, got, tt.want)
 		}
+	}
+
+	// Typing "/" alone must still complete root filesystem entries, not "/compact".
+	if got := c.Complete("/", true); reflect.DeepEqual(got, []string{"compact"}) {
+		t.Errorf("Complete(\"/\", true) shadowed root filesystem with /compact")
 	}
 }
 

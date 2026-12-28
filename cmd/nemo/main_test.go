@@ -487,3 +487,37 @@ func TestValidateFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigCompaction(t *testing.T) {
+	cfg, err := loadConfig(`{
+		"base_url": "https://example.test/v1",
+		"model": "m",
+		"api_key": "k",
+		"context_window": 128000,
+		"compaction": {
+			"enabled": false,
+			"reserve_tokens": 8192,
+			"keep_recent_tokens": 12000,
+			"summary_max_tokens": 2048,
+			"model": "fast-model"
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if cfg.ContextWindow != 128000 {
+		t.Errorf("ContextWindow = %d, want 128000", cfg.ContextWindow)
+	}
+	if cfg.Compaction.Enabled == nil || *cfg.Compaction.Enabled {
+		t.Errorf("Compaction.Enabled = %v, want false", cfg.Compaction.Enabled)
+	}
+	if cfg.Compaction.ReserveTokens != 8192 || cfg.Compaction.KeepRecentTokens != 12000 ||
+		cfg.Compaction.SummaryMaxTokens != 2048 || cfg.Compaction.Model != "fast-model" {
+		t.Errorf("Compaction = %+v", cfg.Compaction)
+	}
+
+	ag := buildAgent(cfg)
+	if ag.ContextWindow != 128000 || ag.Compaction.Model != "fast-model" || ag.Compaction.Enabled == nil || *ag.Compaction.Enabled {
+		t.Errorf("buildAgent did not wire compaction config: window=%d compaction=%+v", ag.ContextWindow, ag.Compaction)
+	}
+}

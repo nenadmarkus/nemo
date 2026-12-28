@@ -1639,7 +1639,7 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 			if err == io.EOF {
 				break
 			}
-			return sseResult{}, fmt.Errorf("stream read error: %v", err)
+			return sseResult{streamed: streamed}, fmt.Errorf("stream read error: %v", err)
 		}
 
 		line = strings.TrimRight(line, "\r\n")
@@ -1806,11 +1806,24 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 	return sseResult{assistant: assistant, streamed: streamed, finishReason: finishReason, usage: streamUsage}, nil
 }
 
+// APIError is a non-200 HTTP error returned by the LLM endpoint.
+type APIError struct {
+	StatusCode int
+	Status     string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("upstream %s: %s", e.Status,
+		TruncateUTF8(e.Body, 1024, " ...[truncated]"))
+}
+
 // llmCallStream posts a streaming chat request (stream: true) and feeds
 // reasoning and content tokens to the callbacks as they arrive. It returns the
 // assembled assistant message plus stream-end metadata. Connect errors and
-// 429/5xx statuses are retried with capped exponential backoff; a mid-stream
-// failure that already delivered tokens is surfaced instead.
+// 429/5xx statuses are retried with capped exponential backoff; non-429 4xx
+// responses fail fast with *APIError; a mid-stream failure that already
+// delivered tokens is surfaced with res.streamed preserved.
 func llmCallStream(
 	ctx context.Context,
 	url, apiKey string,
@@ -1853,12 +1866,20 @@ func llmCallStream(
 				resp.Body.Close()
 				cancel()
 				if err == nil {
-					err = fmt.Errorf("upstream %s: %s", resp.Status,
-						TruncateUTF8(strings.TrimSpace(string(respBody)), 1024, " ...[truncated]"))
-				}
-				if onSystem != nil {
-					onSystem(fmt.Sprintf("upstream %s: %s", resp.Status,
-						TruncateUTF8(strings.TrimSpace(string(respBody)), 1024, " ...[truncated]")))
+					apiErr := &APIError{
+						StatusCode: resp.StatusCode,
+						Status:     resp.Status,
+						Body:       strings.TrimSpace(string(respBody)),
+					}
+					if onSystem != nil {
+						onSystem(apiErr.Error())
+					}
+					if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+						return sseResult{}, apiErr
+					}
+					err = apiErr
+				} else if onSystem != nil {
+					onSystem(fmt.Sprintf("upstream %s: %v", resp.Status, err))
 				}
 			} else {
 				res, readErr := readSSEStream(resp.Body, onReasoning, onContent, onSystem)
@@ -1871,7 +1892,7 @@ func llmCallStream(
 					return res, nil
 				}
 				if res.streamed {
-					return sseResult{}, readErr
+					return res, readErr
 				}
 				// Stream died before delivering anything; treat as transient.
 				err = readErr
@@ -2126,12 +2147,107 @@ func processToolCalls(
 	}
 }
 
+// Default context-compaction budgets.
+const (
+	// DefaultContextWindow is assumed when Agent.ContextWindow is unset (0);
+	// API overflow errors still trigger reactive compaction for smaller models.
+	DefaultContextWindow = 1_000_000
+	// DefaultCompactionReserve is the headroom kept below the context window.
+	DefaultCompactionReserve = 16_384
+	// DefaultCompactionKeepRecent is the recent-token suffix preserved verbatim.
+	DefaultCompactionKeepRecent = 20_000
+)
+
+// CompactionConfig configures automatic and manual context compaction.
+// Zero values enable compaction with default budgets.
+type CompactionConfig struct {
+	Enabled          *bool  `json:"enabled,omitempty"`            // nil = true (enabled by default)
+	ReserveTokens    int    `json:"reserve_tokens,omitempty"`     // 0 = DefaultCompactionReserve
+	KeepRecentTokens int    `json:"keep_recent_tokens,omitempty"` // 0 = DefaultCompactionKeepRecent
+	SummaryMaxTokens int    `json:"summary_max_tokens,omitempty"` // 0 = omit max_tokens (does not inherit Agent.MaxTokens)
+	Model            string `json:"model,omitempty"`              // "" = use Agent.Model
+}
+
+// CompactionState holds cumulative state carried across compactions in a Session.
+type CompactionState struct {
+	Summary        string
+	ReadFiles      []string
+	ModifiedFiles  []string
+	Count          int
+	PostCompactLen int // len(Messages) immediately after the most recent compaction
+}
+
 // Session is one ongoing conversation: the running user/assistant/tool
 // history, so context persists across turns, plus cumulative token/cost
-// accounting as reported by the provider.
+// accounting as reported by the provider and compaction tracking state.
 type Session struct {
-	Messages []map[string]any
-	Usage    Usage
+	Messages          []map[string]any
+	Usage             Usage
+	LastContextTokens int64           // PromptTokens + CompletionTokens from the last LLM response
+	LastUsageMsgCount int             // len(Messages) when LastContextTokens was recorded
+	Compaction        CompactionState // cumulative state across repeated compactions
+}
+
+// SessionCheckpoint is an opaque snapshot of Session conversation state
+// captured by Checkpoint and restored by Rollback.
+type SessionCheckpoint struct {
+	messages          []map[string]any
+	lastContextTokens int64
+	lastUsageMsgCount int
+	compaction        CompactionState
+}
+
+func cloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneCompactionState(c CompactionState) CompactionState {
+	c.ReadFiles = cloneStrings(c.ReadFiles)
+	c.ModifiedFiles = cloneStrings(c.ModifiedFiles)
+	return c
+}
+
+// Checkpoint captures the session's conversation state so a failed or
+// cancelled turn can be rolled back cleanly even if compaction shrank
+// Messages mid-turn. It allocates a fresh backing slice for Messages and
+// clones Compaction file lists; individual message maps are treated as
+// immutable once appended to Session.Messages.
+func (s *Session) Checkpoint() SessionCheckpoint {
+	if s == nil {
+		return SessionCheckpoint{}
+	}
+	msgs := make([]map[string]any, len(s.Messages))
+	copy(msgs, s.Messages)
+	return SessionCheckpoint{
+		messages:          msgs,
+		lastContextTokens: s.LastContextTokens,
+		lastUsageMsgCount: s.LastUsageMsgCount,
+		compaction:        cloneCompactionState(s.Compaction),
+	}
+}
+
+// Rollback restores the session's conversation state to cp. Cumulative Usage
+// is intentionally preserved because spent tokens were already billed. A
+// checkpoint can be rolled back safely more than once.
+func (s *Session) Rollback(cp SessionCheckpoint) {
+	if s == nil {
+		return
+	}
+	if cp.messages == nil {
+		s.Messages = nil
+	} else {
+		msgs := make([]map[string]any, len(cp.messages))
+		copy(msgs, cp.messages)
+		s.Messages = msgs
+	}
+	s.LastContextTokens = cp.lastContextTokens
+	s.LastUsageMsgCount = cp.lastUsageMsgCount
+	s.Compaction = cloneCompactionState(cp.compaction)
 }
 
 // NewSession returns an empty Session.
@@ -2152,6 +2268,8 @@ type Agent struct {
 	Temperature       *float64       // nil = omit from the request
 	MaxTokens         int            // 0 = omit from the request
 	MaxToolIterations int            // 0 = unbounded; >0 caps iterations per turn
+	ContextWindow     int            // 0 = DefaultContextWindow (1_000_000)
+	Compaction        CompactionConfig
 	SystemPrompt      string
 }
 
@@ -2286,11 +2404,12 @@ func buildRequestBody(ag *Agent, messages []map[string]any, specs []map[string]a
 // Run appends the user's message to the session, streams the assistant reply
 // through the callbacks while running the tool-use loop, and leaves the full
 // exchange in the history. It returns nil once the assistant answers with
-// plain content. A reply with neither content nor tool calls (a quirk of
-// some reasoning models after a long CoT) is retried once with a nudge
-// before the turn fails. On an empty session the agent's system prompt is
-// seeded, so the first agent to run on a session defines its standing
-// instructions.
+// plain content. A message starting with "/compact" (followed by EOF or
+// whitespace) short-circuits the loop to compact the session instead. A reply
+// with neither content nor tool calls (a quirk of some reasoning models after
+// a long CoT) is retried once with a nudge before the turn fails. On an empty
+// session the agent's system prompt is seeded, so the first agent to run on a
+// session defines its standing instructions.
 func (ag *Agent) Run(
 	ctx context.Context,
 	s *Session,
@@ -2299,6 +2418,26 @@ func (ag *Agent) Run(
 	onToolStart func(callID, name, args string),
 	onToolEnd func(callID, name, args string, ok bool, detail string),
 ) error {
+	if instructions, ok := parseCompactCommand(message); ok {
+		if !ag.compactionEnabled() {
+			if onSystem != nil {
+				onSystem("compaction is disabled")
+			}
+			return nil
+		}
+		res, err := ag.compact(ctx, s, compactOptions{
+			instructions:     instructions,
+			keepRecentTokens: -1,
+			allowFullCompact: true,
+		}, onSystem)
+		if err != nil {
+			return err
+		}
+		if res.Skipped && onSystem != nil {
+			onSystem("nothing to compact")
+		}
+		return nil
+	}
 
 	addMessage := func(msg map[string]any) {
 		s.Messages = append(s.Messages, msg)
@@ -2329,25 +2468,90 @@ func (ag *Agent) Run(
 	// exchanges are kept.
 	nudges := 0
 	const maxNudges = 1
+	compactedThisIter := false
+	overflowRetried := false
 	for iter := 0; maxIter <= 0 || iter < maxIter; iter++ {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+
+		// Proactive threshold compaction before building the request.
+		if ag.compactionEnabled() && !compactedThisIter {
+			if s.EstimateContextTokens() > ag.compactionThreshold() {
+				compactedThisIter = true
+				if _, cerr := ag.compact(ctx, s, compactOptions{
+					keepRecentTokens: -1,
+					allowFullCompact: false,
+				}, onSystem); cerr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					if onSystem != nil {
+						onSystem(fmt.Sprintf("auto-compaction failed: %v", cerr))
+					}
+				}
+			}
 		}
 
 		reqBody := buildRequestBody(ag, s.Messages, specs)
 
 		// Stream the assistant reply through the caller's callbacks.
 		res, err := llmCallStream(ctx, ag.Endpoint, ag.APIKey, reqBody, onReasoning, onContent, onSystem)
+
+		// Step A: record billed usage for any response that arrived cleanly
+		// (including silent overflow).
+		if err == nil {
+			s.Usage.add(res.usage)
+		}
+
+		// Step B: reactive overflow detection before addMessage, nudge, or
+		// tool execution. Restricted to !res.streamed so partial output is
+		// never duplicated.
+		var toolCalls []any
+		if err == nil {
+			toolCalls, _ = res.assistant["tool_calls"].([]any)
+		}
+		msgEmpty := err == nil && res.assistant["content"] == nil && len(toolCalls) == 0
+		if !res.streamed && isContextOverflow(err, res.finishReason, res.usage, msgEmpty, ag.effectiveContextWindow()) {
+			if ag.compactionEnabled() && !overflowRetried {
+				overflowRetried = true
+				compactedThisIter = true
+				if onSystem != nil {
+					onSystem("context overflow detected; compacting and retrying")
+				}
+				if plan := ag.planOverflowCompaction(s); plan != nil {
+					if _, cerr := ag.executeCompaction(ctx, s, plan, "", onSystem); cerr == nil {
+						continue
+					} else if ctx.Err() != nil {
+						return ctx.Err()
+					} else if onSystem != nil {
+						onSystem(fmt.Sprintf("overflow compaction failed: %v", cerr))
+					}
+				}
+			}
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("context overflow (finish_reason: %q, prompt_tokens: %d)",
+				res.finishReason, res.usage.PromptTokens)
+		}
+
+		// Step C: non-overflow error.
 		if err != nil {
 			return err
 		}
-		s.Usage.add(res.usage)
-		msg := res.assistant
 
+		// Step D: normal path.
+		compactedThisIter = false
+		overflowRetried = false
+		msg := res.assistant
 		addMessage(msg)
+		if res.usage.PromptTokens > 0 {
+			s.LastContextTokens = res.usage.PromptTokens + res.usage.CompletionTokens
+			s.LastUsageMsgCount = len(s.Messages)
+		}
 
 		// No (or malformed) tool_calls: the streamed content is the answer.
-		toolCalls, _ := msg["tool_calls"].([]any)
 		if len(toolCalls) == 0 {
 			if msg["content"] == nil {
 				if nudges < maxNudges {
@@ -2519,8 +2723,9 @@ func NewSubagentTool(sub *Agent) Tool {
 
 // FinalAnswer returns the text of the last assistant message that carries
 // content without tool calls — the closing reply of a finished run.
-// Intermediate assistant messages (text emitted alongside tool calls) are
-// skipped, so only the final answer is surfaced.
+// Intermediate assistant messages (text emitted alongside tool calls) and
+// synthetic compaction acknowledgments are skipped, so only the final answer
+// is surfaced.
 func (s *Session) FinalAnswer() string {
 	if s == nil {
 		return ""
@@ -2528,6 +2733,9 @@ func (s *Session) FinalAnswer() string {
 	for i := len(s.Messages) - 1; i >= 0; i-- {
 		m := s.Messages[i]
 		if m["role"] != "assistant" {
+			continue
+		}
+		if isCompactionAckAt(s.Messages, i) {
 			continue
 		}
 		if calls, _ := m["tool_calls"].([]any); len(calls) > 0 {
@@ -2538,4 +2746,799 @@ func (s *Session) FinalAnswer() string {
 		}
 	}
 	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Context compaction: overflow detection, token estimation, cut-point
+// planning, transcript serialization, file-ops tracking, and summarization.
+// ---------------------------------------------------------------------------
+
+const (
+	compactionSummaryPrefix = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+	compactionSummarySuffix = "\n</summary>"
+	compactionAckContent    = "Understood. I have the compacted context and will continue from here."
+
+	compactionImageTokens        = 1200
+	compactionMaxTextBytes       = 16 << 10
+	compactionMaxToolArgsBytes   = 2 << 10
+	compactionMaxToolResultBytes = 8 << 10
+	compactionMaxPrevSummary     = 32 << 10
+)
+
+const compactionSystemPrompt = "You are a context summarization assistant. " +
+	"Your task is to read the conversation transcript inside <conversation>...</conversation> and produce a structured, faithful handoff summary so another assistant can seamlessly continue the work.\n" +
+	"Do NOT continue the conversation, do NOT answer questions asked inside the transcript, and do NOT call tools. Output only the markdown summary."
+
+const compactionSummaryPrompt = "Summarize the conversation inside <conversation>...</conversation> using this exact markdown structure:\n\n" +
+	"## Goal\n[What the user is trying to accomplish]\n\n" +
+	"## Constraints & Preferences\n- [Requirements, restrictions, or preferences stated by the user]\n\n" +
+	"## Progress\n### Done\n- [x] [Completed items]\n### In Progress\n- [ ] [Active work]\n### Blocked\n- [Blockers or open issues, if any]\n\n" +
+	"## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n" +
+	"## Next Steps\n1. [Immediate next actions]\n\n" +
+	"## Critical Context\n- [Exact file paths, symbol names, commands, errors, or facts needed to continue]\n\n" +
+	"Be concise, factual, and preserve exact identifiers and paths."
+
+const compactionUpdatePrompt = "Update the existing summary in <previous-summary>...</previous-summary> by incorporating the new conversation transcript in <conversation>...</conversation>.\n" +
+	"Preserve still-relevant goals, constraints, decisions, and critical context; move newly completed work to Done; update In Progress, Blocked, and Next Steps; drop obsolete details.\n" +
+	"Use the exact same markdown structure (## Goal, ## Constraints & Preferences, ## Progress, ## Key Decisions, ## Next Steps, ## Critical Context). Output only the updated markdown summary."
+
+const compactionTurnPrefixPrompt = "The conversation was split mid-turn. Summarize the earlier portion of the current turn inside <conversation>...</conversation> using this exact markdown structure:\n\n" +
+	"### Original Request\n[What the user asked in this turn]\n\n" +
+	"### Progress So Far\n- [Tool calls, findings, and changes made before the split]\n\n" +
+	"### Context Needed to Continue\n- [Exact paths, identifiers, or state needed for the remaining tool calls]\n\n" +
+	"Be concise and factual. Output only this markdown section."
+
+var (
+	nonOverflowPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?is)throttl`),
+		regexp.MustCompile(`(?is)rate.?limit`),
+		regexp.MustCompile(`(?is)tokens per minute`),
+		regexp.MustCompile(`(?is)requests per minute`),
+		regexp.MustCompile(`(?is)too many tokens.{0,40}wait`),
+		regexp.MustCompile(`(?is)quota exceeded`),
+	}
+	overflowPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?is)context_length_exceeded`),
+		regexp.MustCompile(`(?is)maximum context length`),
+		regexp.MustCompile(`(?is)prompt (?:is )?too long`),
+		regexp.MustCompile(`(?is)input (?:is )?too long`),
+		regexp.MustCompile(`(?is)exceeds the (?:maximum|available) (?:context|token)`),
+		regexp.MustCompile(`(?is)input (?:length|token count).*exceeds`),
+		regexp.MustCompile(`(?is)token count.*exceeds`),
+		regexp.MustCompile(`(?is)exceeds.*context (?:window|length|size|limit)`),
+		regexp.MustCompile(`(?is)decoded body exceeds \d+ bytes`),
+		regexp.MustCompile(`(?is)request (?:body |payload )?(?:is )?too large`),
+		regexp.MustCompile(`(?is)kv cache.*(?:full|exceeded|insufficient|out of)`),
+	}
+)
+
+// CompactionResult reports the outcome of a Compact call. When Skipped is
+// true, all other fields are zero-valued and no LLM call was made.
+type CompactionResult struct {
+	Skipped       bool
+	Summary       string
+	TokensBefore  int64
+	TokensAfter   int64
+	CompactedMsgs int
+	KeptMsgs      int
+}
+
+type compactOptions struct {
+	instructions     string
+	keepRecentTokens int  // < 0 = ag.effectiveKeepRecentTokens(); >= 0 = explicit override
+	allowFullCompact bool // true for manual compaction; false for auto/reactive
+}
+
+type compactionPlan struct {
+	systemMsg      map[string]any
+	historyMsgs    []map[string]any
+	turnPrefixMsgs []map[string]any
+	keptMsgs       []map[string]any
+	isSplitTurn    bool
+	tokensBefore   int64
+}
+
+func (ag *Agent) compactionEnabled() bool {
+	return ag.Compaction.Enabled == nil || *ag.Compaction.Enabled
+}
+
+func (ag *Agent) effectiveContextWindow() int {
+	if ag.ContextWindow > 0 {
+		return ag.ContextWindow
+	}
+	return DefaultContextWindow
+}
+
+func (ag *Agent) effectiveReserveTokens() int {
+	window := ag.effectiveContextWindow()
+	reserve := ag.Compaction.ReserveTokens
+	if reserve <= 0 {
+		reserve = DefaultCompactionReserve
+	}
+	if maxReserve := window / 4; reserve > maxReserve {
+		reserve = maxReserve
+	}
+	return reserve
+}
+
+func (ag *Agent) effectiveKeepRecentTokens() int {
+	window := ag.effectiveContextWindow()
+	reserve := ag.effectiveReserveTokens()
+	keep := ag.Compaction.KeepRecentTokens
+	if keep <= 0 {
+		keep = DefaultCompactionKeepRecent
+	}
+	if maxKeep := (window - reserve) / 2; keep > maxKeep {
+		keep = maxKeep
+	}
+	return keep
+}
+
+func (ag *Agent) compactionThreshold() int64 {
+	t := ag.effectiveContextWindow() - ag.effectiveReserveTokens()
+	if t < 1 {
+		t = 1
+	}
+	return int64(t)
+}
+
+// isContextOverflow reports whether a single LLM call failed due to context
+// window exhaustion. respUsage is the usage of that single response (never
+// cumulative Session.Usage); on HTTP/stream errors respUsage is zero.
+func isContextOverflow(err error, finishReason string, respUsage Usage, msgEmpty bool, contextWindow int) bool {
+	if err == nil {
+		return finishReason == "length" &&
+			msgEmpty &&
+			respUsage.CompletionTokens == 0 &&
+			contextWindow > 0 &&
+			respUsage.PromptTokens >= int64(contextWindow)
+	}
+
+	var apiErr *APIError
+	text := err.Error()
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusTooManyRequests {
+			return false
+		}
+		if apiErr.StatusCode == http.StatusRequestEntityTooLarge {
+			return true
+		}
+		text = apiErr.Status + "\n" + apiErr.Body
+	}
+
+	for _, re := range nonOverflowPatterns {
+		if re.MatchString(text) {
+			return false
+		}
+	}
+	for _, re := range overflowPatterns {
+		if re.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseCompactCommand detects a manual "/compact [instructions]" command.
+// Only exact "/compact" or "/compact" followed by ASCII whitespace matches,
+// so paths like "/compact/file.go" or words like "/compaction" pass through.
+func parseCompactCommand(message string) (string, bool) {
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "/compact" {
+		return "", true
+	}
+	if strings.HasPrefix(trimmed, "/compact") && len(trimmed) > len("/compact") {
+		switch trimmed[len("/compact")] {
+		case ' ', '\t', '\n', '\r':
+			return strings.TrimSpace(trimmed[len("/compact"):]), true
+		}
+	}
+	return "", false
+}
+
+func isCompactionSummaryMessage(m map[string]any) bool {
+	if m == nil || m["role"] != "user" {
+		return false
+	}
+	c, ok := m["content"].(string)
+	return ok && strings.HasPrefix(c, compactionSummaryPrefix) && strings.HasSuffix(c, compactionSummarySuffix)
+}
+
+func isCompactionAckAt(msgs []map[string]any, i int) bool {
+	if i <= 0 || i >= len(msgs) {
+		return false
+	}
+	m := msgs[i]
+	if m == nil || m["role"] != "assistant" {
+		return false
+	}
+	c, ok := m["content"].(string)
+	return ok && c == compactionAckContent && isCompactionSummaryMessage(msgs[i-1])
+}
+
+// estimateMessageTokens returns a fast heuristic token count for one message
+// (~1 token per 4 bytes of text, fixed estimate for image attachments).
+func estimateMessageTokens(m map[string]any) int64 {
+	if m == nil {
+		return 0
+	}
+	var tokens int64 = 4
+	switch c := m["content"].(type) {
+	case string:
+		tokens += int64((len(c) + 3) / 4)
+	case []any:
+		for _, p := range c {
+			pm, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch pm["type"] {
+			case "text":
+				if t, ok := pm["text"].(string); ok {
+					tokens += int64((len(t) + 3) / 4)
+				}
+			case "image_url":
+				tokens += compactionImageTokens
+			}
+		}
+	}
+	if calls, ok := m["tool_calls"].([]any); ok {
+		for _, tc := range calls {
+			name, args := toolCallMeta(tc)
+			tokens += int64((len(name) + len(args) + 3) / 4)
+		}
+	}
+	return tokens
+}
+
+// EstimateContextTokens estimates the session's current prompt context size.
+// When provider usage was recorded for an earlier message count, it uses that
+// baseline plus heuristic estimates only for trailing messages appended since;
+// otherwise it sums heuristic estimates across all messages.
+func (s *Session) EstimateContextTokens() int64 {
+	if s == nil {
+		return 0
+	}
+	if s.LastContextTokens > 0 && s.LastUsageMsgCount > 0 && s.LastUsageMsgCount <= len(s.Messages) {
+		total := s.LastContextTokens
+		for _, m := range s.Messages[s.LastUsageMsgCount:] {
+			total += estimateMessageTokens(m)
+		}
+		return total
+	}
+	var total int64
+	for _, m := range s.Messages {
+		total += estimateMessageTokens(m)
+	}
+	return total
+}
+
+func isValidCutPoint(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	role, _ := m["role"].(string)
+	return role == "user" || role == "assistant"
+}
+
+// planCompaction determines how to split s.Messages into compacted history
+// (plus an optional split-turn prefix) and verbatim kept recent messages.
+// Returns nil when there is nothing meaningful to compact.
+func planCompaction(s *Session, keepRecentTokens int, allowFullCompact bool) *compactionPlan {
+	if s == nil || len(s.Messages) == 0 {
+		return nil
+	}
+	msgs := s.Messages
+
+	var systemMsg map[string]any
+	startIdx := 0
+	if msgs[0]["role"] == "system" {
+		systemMsg = msgs[0]
+		startIdx = 1
+	}
+
+	historyStart := startIdx
+	if historyStart < len(msgs) && isCompactionSummaryMessage(msgs[historyStart]) {
+		historyStart++
+		if historyStart < len(msgs) && isCompactionAckAt(msgs, historyStart) {
+			historyStart++
+		}
+	}
+	if historyStart >= len(msgs) {
+		return nil
+	}
+	if s.Compaction.Count > 0 && len(msgs) == s.Compaction.PostCompactLen {
+		return nil
+	}
+
+	// Walk backward accumulating suffix tokens until crossing keepRecentTokens.
+	var acc int64
+	crossIdx := -1
+	for i := len(msgs) - 1; i >= historyStart; i-- {
+		acc += estimateMessageTokens(msgs[i])
+		if acc >= int64(keepRecentTokens) {
+			crossIdx = i
+			break
+		}
+	}
+
+	var cutIdx int
+	if crossIdx >= 0 {
+		// Choose the largest valid cut point <= crossIdx so tool-call batches
+		// stay paired atomically and suffix size is at least keepRecentTokens.
+		cutIdx = -1
+		for i := crossIdx; i >= historyStart; i-- {
+			if isValidCutPoint(msgs[i]) {
+				cutIdx = i
+				break
+			}
+		}
+		if cutIdx <= historyStart {
+			if !allowFullCompact {
+				return nil
+			}
+			cutIdx = len(msgs)
+		}
+	} else {
+		if !allowFullCompact {
+			return nil
+		}
+		cutIdx = len(msgs)
+	}
+
+	plan := &compactionPlan{
+		systemMsg:    systemMsg,
+		keptMsgs:     msgs[cutIdx:],
+		tokensBefore: s.EstimateContextTokens(),
+	}
+
+	if cutIdx < len(msgs) && msgs[cutIdx]["role"] == "assistant" {
+		turnStartIdx := historyStart
+		for i := cutIdx - 1; i >= historyStart; i-- {
+			if msgs[i]["role"] == "user" {
+				turnStartIdx = i
+				break
+			}
+		}
+		plan.isSplitTurn = true
+		plan.historyMsgs = msgs[historyStart:turnStartIdx]
+		plan.turnPrefixMsgs = msgs[turnStartIdx:cutIdx]
+	} else {
+		plan.historyMsgs = msgs[historyStart:cutIdx]
+	}
+
+	if len(plan.historyMsgs) == 0 && len(plan.turnPrefixMsgs) == 0 {
+		return nil
+	}
+	return plan
+}
+
+func (ag *Agent) planOverflowCompaction(s *Session) *compactionPlan {
+	keep := ag.effectiveKeepRecentTokens()
+	candidates := []int{keep, keep / 2, keep / 4, 0}
+	prev := -1
+	for _, c := range candidates {
+		if c == prev {
+			continue
+		}
+		prev = c
+		if plan := planCompaction(s, c, false); plan != nil {
+			return plan
+		}
+	}
+	return nil
+}
+
+func extractMessageText(m map[string]any, limit int) string {
+	switch c := m["content"].(type) {
+	case string:
+		return TruncateUTF8(c, limit, " ...[truncated]")
+	case []any:
+		var textParts []string
+		imageCount := 0
+		for _, p := range c {
+			pm, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch pm["type"] {
+			case "text":
+				if t, ok := pm["text"].(string); ok && t != "" {
+					textParts = append(textParts, t)
+				}
+			case "image_url":
+				imageCount++
+			}
+		}
+		var out []string
+		if len(textParts) > 0 {
+			textBudget := limit
+			if imageCount > 0 {
+				reserve := imageCount * (len("\n[image omitted]"))
+				if textBudget > reserve {
+					textBudget -= reserve
+				} else {
+					textBudget = 0
+				}
+			}
+			if textBudget > 0 {
+				out = append(out, TruncateUTF8(strings.Join(textParts, "\n"), textBudget, " ...[truncated]"))
+			}
+		}
+		for i := 0; i < imageCount; i++ {
+			out = append(out, "[image omitted]")
+		}
+		return strings.Join(out, "\n")
+	}
+	return ""
+}
+
+// serializeMessages flattens messages into a bounded plain-text transcript
+// for summarization, stripping reasoning_details and image payloads.
+func serializeMessages(msgs []map[string]any, maxBytes int) string {
+	entries := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		role, _ := m["role"].(string)
+		switch role {
+		case "user":
+			if text := extractMessageText(m, compactionMaxTextBytes); text != "" {
+				entries = append(entries, "[User]: "+text)
+			}
+		case "assistant":
+			if text := extractMessageText(m, compactionMaxTextBytes); text != "" {
+				entries = append(entries, "[Assistant]: "+text)
+			}
+			if calls, ok := m["tool_calls"].([]any); ok && len(calls) > 0 {
+				var cs []string
+				for _, tc := range calls {
+					name, args := toolCallMeta(tc)
+					if name == "" {
+						name = "(malformed)"
+					}
+					args = TruncateUTF8(args, compactionMaxToolArgsBytes, " ...[truncated]")
+					cs = append(cs, fmt.Sprintf("%s(%s)", name, args))
+				}
+				entries = append(entries, "[Assistant tool calls]: "+strings.Join(cs, "; "))
+			}
+		case "tool":
+			id, _ := m["tool_call_id"].(string)
+			text := extractMessageText(m, compactionMaxToolResultBytes)
+			if id != "" {
+				entries = append(entries, fmt.Sprintf("[Tool result (%s)]: %s", id, text))
+			} else {
+				entries = append(entries, "[Tool result]: "+text)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	if maxBytes <= 0 {
+		return strings.Join(entries, "\n\n")
+	}
+
+	const omittedBanner = "[...earlier transcript omitted due to size...]\n\n"
+	// Select as many newest entries as fit within maxBytes.
+	total := 0
+	start := len(entries)
+	for i := len(entries) - 1; i >= 0; i-- {
+		add := len(entries[i])
+		if start < len(entries) {
+			add += 2 // "\n\n"
+		}
+		budget := maxBytes
+		if i > 0 {
+			budget -= len(omittedBanner)
+		}
+		if total+add > budget {
+			break
+		}
+		total += add
+		start = i
+	}
+	if start == 0 {
+		return strings.Join(entries, "\n\n")
+	}
+	if start == len(entries) {
+		// Even the single newest entry exceeds maxBytes: hard-truncate it.
+		last := entries[len(entries)-1]
+		if len(entries) > 1 && maxBytes > len(omittedBanner)+32 {
+			avail := maxBytes - len(omittedBanner) - len(" ...[truncated]")
+			if avail < 0 {
+				avail = 0
+			}
+			return omittedBanner + TruncateUTF8(last, avail, " ...[truncated]")
+		}
+		const marker = " ...[truncated]"
+		if maxBytes <= len(marker) {
+			return TruncateUTF8(last, maxBytes, "")
+		}
+		return TruncateUTF8(last, maxBytes-len(marker), marker)
+	}
+	return omittedBanner + strings.Join(entries[start:], "\n\n")
+}
+
+// extractFileOps collects read/modified file paths from assistant tool calls
+// in msgs (only the messages being compacted) and merges them with prev.
+func extractFileOps(msgs []map[string]any, prev CompactionState) (readOnly, modified []string) {
+	readSet := make(map[string]bool, len(prev.ReadFiles))
+	modSet := make(map[string]bool, len(prev.ModifiedFiles))
+	for _, p := range prev.ReadFiles {
+		if p != "" {
+			readSet[p] = true
+		}
+	}
+	for _, p := range prev.ModifiedFiles {
+		if p != "" {
+			modSet[p] = true
+		}
+	}
+
+	for _, m := range msgs {
+		if m == nil || m["role"] != "assistant" {
+			continue
+		}
+		calls, ok := m["tool_calls"].([]any)
+		if !ok {
+			continue
+		}
+		for _, tc := range calls {
+			name, argStr := toolCallMeta(tc)
+			if name != "read" && name != "write" && name != "edit" && name != "delete" {
+				continue
+			}
+			var args map[string]any
+			if err := json.Unmarshal([]byte(argStr), &args); err != nil {
+				continue
+			}
+			p, _ := args["path"].(string)
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if name == "read" {
+				readSet[p] = true
+			} else {
+				modSet[p] = true
+			}
+		}
+	}
+
+	for p := range modSet {
+		delete(readSet, p)
+		modified = append(modified, p)
+	}
+	for p := range readSet {
+		readOnly = append(readOnly, p)
+	}
+	sort.Strings(readOnly)
+	sort.Strings(modified)
+	return readOnly, modified
+}
+
+func formatFileOps(readOnly, modified []string) string {
+	var b strings.Builder
+	if len(readOnly) > 0 {
+		b.WriteString("\n\n<read-files>\n")
+		b.WriteString(strings.Join(readOnly, "\n"))
+		b.WriteString("\n</read-files>")
+	}
+	if len(modified) > 0 {
+		b.WriteString("\n\n<modified-files>\n")
+		b.WriteString(strings.Join(modified, "\n"))
+		b.WriteString("\n</modified-files>")
+	}
+	return b.String()
+}
+
+func (ag *Agent) summarizeCall(ctx context.Context, s *Session, userPrompt string, onSystem func(string)) (string, error) {
+	model := ag.Model
+	if ag.Compaction.Model != "" {
+		model = ag.Compaction.Model
+	}
+	reqBody := map[string]any{
+		"model": model,
+		"messages": []map[string]any{
+			{"role": "system", "content": compactionSystemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	if ag.Compaction.SummaryMaxTokens > 0 {
+		reqBody["max_tokens"] = ag.Compaction.SummaryMaxTokens
+	}
+	for k, v := range ag.Extra {
+		if !reservedRequestKeys[k] {
+			reqBody[k] = v
+		}
+	}
+
+	res, err := llmCallStream(ctx, ag.Endpoint, ag.APIKey, reqBody, nil, nil, onSystem)
+	if err != nil {
+		return "", err
+	}
+	s.Usage.add(res.usage)
+	summary, _ := res.assistant["content"].(string)
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return "", errors.New("compaction summary was empty")
+	}
+	return summary, nil
+}
+
+func buildHistorySummaryPrompt(prevSummary, transcript, instructions string, prevCap int) string {
+	var b strings.Builder
+	if prevSummary != "" {
+		b.WriteString(compactionUpdatePrompt)
+		b.WriteString("\n\n<previous-summary>\n")
+		b.WriteString(TruncateUTF8(prevSummary, prevCap, "\n[...previous summary truncated...]"))
+		b.WriteString("\n</previous-summary>")
+	} else {
+		b.WriteString(compactionSummaryPrompt)
+	}
+	b.WriteString("\n\n<conversation>\n")
+	b.WriteString(transcript)
+	b.WriteString("\n</conversation>")
+	if strings.TrimSpace(instructions) != "" {
+		b.WriteString("\n\n<additional-focus>\n")
+		b.WriteString(strings.TrimSpace(instructions))
+		b.WriteString("\n</additional-focus>")
+	}
+	return b.String()
+}
+
+func buildTurnPrefixPrompt(transcript, instructions string) string {
+	var b strings.Builder
+	b.WriteString(compactionTurnPrefixPrompt)
+	b.WriteString("\n\n<conversation>\n")
+	b.WriteString(transcript)
+	b.WriteString("\n</conversation>")
+	if strings.TrimSpace(instructions) != "" {
+		b.WriteString("\n\n<additional-focus>\n")
+		b.WriteString(strings.TrimSpace(instructions))
+		b.WriteString("\n</additional-focus>")
+	}
+	return b.String()
+}
+
+func formatCompactTokens(n int64) string {
+	if n >= 1000 {
+		return fmt.Sprintf("~%dk", (n+500)/1000)
+	}
+	return fmt.Sprintf("~%d", n)
+}
+
+func (ag *Agent) executeCompaction(
+	ctx context.Context,
+	s *Session,
+	plan *compactionPlan,
+	instructions string,
+	onSystem func(string),
+) (*CompactionResult, error) {
+	maxBytes := (ag.effectiveContextWindow() - ag.effectiveReserveTokens()) * 3
+	if maxBytes < 4096 {
+		maxBytes = 4096
+	}
+	prevCap := maxBytes / 4
+	if prevCap > compactionMaxPrevSummary {
+		prevCap = compactionMaxPrevSummary
+	}
+	if prevCap < 1024 {
+		prevCap = 1024
+	}
+
+	var baseSummary string
+	if !plan.isSplitTurn {
+		transcript := serializeMessages(plan.historyMsgs, maxBytes)
+		prompt := buildHistorySummaryPrompt(s.Compaction.Summary, transcript, instructions, prevCap)
+		sum, err := ag.summarizeCall(ctx, s, prompt, onSystem)
+		if err != nil {
+			return nil, err
+		}
+		baseSummary = sum
+	} else if len(plan.historyMsgs) > 0 {
+		histTranscript := serializeMessages(plan.historyMsgs, maxBytes)
+		histPrompt := buildHistorySummaryPrompt(s.Compaction.Summary, histTranscript, instructions, prevCap)
+		histSum, err := ag.summarizeCall(ctx, s, histPrompt, onSystem)
+		if err != nil {
+			return nil, err
+		}
+		prefixTranscript := serializeMessages(plan.turnPrefixMsgs, maxBytes)
+		prefixPrompt := buildTurnPrefixPrompt(prefixTranscript, instructions)
+		prefixSum, err := ag.summarizeCall(ctx, s, prefixPrompt, onSystem)
+		if err != nil {
+			return nil, err
+		}
+		baseSummary = histSum + "\n\n## Current Turn Context\n\n" + prefixSum
+	} else {
+		prefixTranscript := serializeMessages(plan.turnPrefixMsgs, maxBytes)
+		prefixPrompt := buildTurnPrefixPrompt(prefixTranscript, instructions)
+		prefixSum, err := ag.summarizeCall(ctx, s, prefixPrompt, onSystem)
+		if err != nil {
+			return nil, err
+		}
+		if s.Compaction.Summary != "" {
+			baseSummary = s.Compaction.Summary + "\n\n## Current Turn Context\n\n" + prefixSum
+		} else {
+			baseSummary = prefixSum
+		}
+	}
+
+	compacted := make([]map[string]any, 0, len(plan.historyMsgs)+len(plan.turnPrefixMsgs))
+	compacted = append(compacted, plan.historyMsgs...)
+	compacted = append(compacted, plan.turnPrefixMsgs...)
+	readOnly, modified := extractFileOps(compacted, s.Compaction)
+	wireSummary := baseSummary + formatFileOps(readOnly, modified)
+
+	// Atomically rewrite s.Messages only after all summarization calls succeed.
+	newMsgs := make([]map[string]any, 0, 3+len(plan.keptMsgs))
+	if plan.systemMsg != nil {
+		newMsgs = append(newMsgs, plan.systemMsg)
+	}
+	newMsgs = append(newMsgs, map[string]any{
+		"role":    "user",
+		"content": compactionSummaryPrefix + wireSummary + compactionSummarySuffix,
+	})
+	if len(plan.keptMsgs) == 0 || plan.keptMsgs[0]["role"] == "user" {
+		newMsgs = append(newMsgs, map[string]any{
+			"role":    "assistant",
+			"content": compactionAckContent,
+		})
+	}
+	newMsgs = append(newMsgs, plan.keptMsgs...)
+
+	s.Messages = newMsgs
+	s.Compaction = CompactionState{
+		Summary:        baseSummary,
+		ReadFiles:      readOnly,
+		ModifiedFiles:  modified,
+		Count:          s.Compaction.Count + 1,
+		PostCompactLen: len(newMsgs),
+	}
+	s.LastContextTokens = 0
+	s.LastUsageMsgCount = 0
+
+	tokensAfter := s.EstimateContextTokens()
+	if onSystem != nil {
+		onSystem(fmt.Sprintf("compacted %d messages (%s -> %s est. tokens)",
+			len(compacted), formatCompactTokens(plan.tokensBefore), formatCompactTokens(tokensAfter)))
+	}
+	return &CompactionResult{
+		Summary:       wireSummary,
+		TokensBefore:  plan.tokensBefore,
+		TokensAfter:   tokensAfter,
+		CompactedMsgs: len(compacted),
+		KeptMsgs:      len(plan.keptMsgs),
+	}, nil
+}
+
+func (ag *Agent) compact(
+	ctx context.Context,
+	s *Session,
+	opts compactOptions,
+	onSystem func(string),
+) (*CompactionResult, error) {
+	if s == nil {
+		return &CompactionResult{Skipped: true}, nil
+	}
+	keep := opts.keepRecentTokens
+	if keep < 0 {
+		keep = ag.effectiveKeepRecentTokens()
+	}
+	plan := planCompaction(s, keep, opts.allowFullCompact)
+	if plan == nil {
+		return &CompactionResult{Skipped: true}, nil
+	}
+	return ag.executeCompaction(ctx, s, plan, opts.instructions, onSystem)
+}
+
+// Compact summarizes older messages in s while preserving recent context.
+// instructions optionally steers what the summary emphasizes. When there is
+// nothing meaningful to compact, Compact returns Skipped=true with nil error
+// and makes no LLM call.
+func (ag *Agent) Compact(ctx context.Context, s *Session, instructions string, onSystem func(string)) (*CompactionResult, error) {
+	return ag.compact(ctx, s, compactOptions{
+		instructions:     instructions,
+		keepRecentTokens: -1,
+		allowFullCompact: true,
+	}, onSystem)
 }

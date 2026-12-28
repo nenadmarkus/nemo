@@ -14,11 +14,13 @@
 //   run.onContent(d => ...); run.onReasoning(d => ...);
 //   await run.done;                             // resolves with the done event
 //   await run.send("follow-up");                // same conversation
+//   await run.compact("focus on auth");         // compact older history
 //   run.cancel();                               // abort mid-stream
 //
 // config = {endpoint, api_key, model, temperature?, max_tokens?,
-// system_prompt?, max_tool_iterations?, tools? (array of tool names),
-// extra? (any other request-body keys, e.g. {reasoning:{effort:"xhigh"}})}.
+// context_window?, compaction?, system_prompt?, max_tool_iterations?,
+// tools? (array of tool names), extra? (any other request-body keys,
+// e.g. {reasoning:{effort:"xhigh"}})}.
 //
 // The browser talks to the LLM endpoint directly (the wasm module uses
 // fetch), so the endpoint must send CORS headers allowing your origin.
@@ -169,6 +171,17 @@
 			const cfg = config || this._config;
 			this.done = new Promise(resolve => { this._resolveDone = resolve; });
 			const id = this.api.raw.send(this.id, JSON.stringify(cfg), message);
+			if (id >= 0) this._config = cfg;
+			return this.done;
+		}
+
+		// compact(instructions?, config?) compacts older session history.
+		// config defaults to the one this run started with.
+		// Returns the new done promise.
+		compact(instructions, config) {
+			const cfg = config || this._config;
+			this.done = new Promise(resolve => { this._resolveDone = resolve; });
+			const id = this.api.raw.compact(this.id, JSON.stringify(cfg), instructions || "");
 			if (id >= 0) this._config = cfg;
 			return this.done;
 		}

@@ -55,13 +55,15 @@ import (
 // ---------------------------------------------------------------------------
 
 type config struct {
-	BaseURL      string         `json:"base_url"` // e.g. "https://api.openai.com/v1"
-	Model        string         `json:"model"`
-	APIKey       string         `json:"api_key"`
-	Temperature  *float64       `json:"temperature"`   // nil = provider default
-	MaxTokens    int            `json:"max_tokens"`    // 0 = provider default
-	SystemPrompt string         `json:"system_prompt"` // "" = nemo's default standing instructions
-	Extra        map[string]any `json:"extra"`         // other request-body keys, merged verbatim
+	BaseURL       string                `json:"base_url"` // e.g. "https://api.openai.com/v1"
+	Model         string                `json:"model"`
+	APIKey        string                `json:"api_key"`
+	Temperature   *float64              `json:"temperature"`    // nil = provider default
+	MaxTokens     int                   `json:"max_tokens"`     // 0 = provider default
+	ContextWindow int                   `json:"context_window"` // 0 = DefaultContextWindow (1M)
+	Compaction    nemo.CompactionConfig `json:"compaction"`     // zero value = enabled with defaults
+	SystemPrompt  string                `json:"system_prompt"`  // "" = nemo's default standing instructions
+	Extra         map[string]any        `json:"extra"`          // other request-body keys, merged verbatim
 }
 
 // loadConfig parses the -config value: a path to a JSON config file if one
@@ -118,15 +120,17 @@ const subagentMaxIterations = 25
 // tool itself, so delegation cannot recurse.
 func buildAgent(cfg config) *nemo.Agent {
 	ag := &nemo.Agent{
-		Name:         "root",
-		Endpoint:     cfg.BaseURL,
-		APIKey:       cfg.APIKey,
-		Model:        cfg.Model,
-		Tools:        nemo.DefaultTools(webpImageURL, gitFilter),
-		Extra:        cfg.Extra,
-		Temperature:  cfg.Temperature,
-		MaxTokens:    cfg.MaxTokens,
-		SystemPrompt: nemo.ResolveSystemPrompt(cfg.SystemPrompt),
+		Name:          "root",
+		Endpoint:      cfg.BaseURL,
+		APIKey:        cfg.APIKey,
+		Model:         cfg.Model,
+		Tools:         nemo.DefaultTools(webpImageURL, gitFilter),
+		Extra:         cfg.Extra,
+		Temperature:   cfg.Temperature,
+		MaxTokens:     cfg.MaxTokens,
+		ContextWindow: cfg.ContextWindow,
+		Compaction:    cfg.Compaction,
+		SystemPrompt:  nemo.ResolveSystemPrompt(cfg.SystemPrompt),
 	}
 	sub := &nemo.Agent{
 		Name:              "subagent",
@@ -138,6 +142,8 @@ func buildAgent(cfg config) *nemo.Agent {
 		Temperature:       cfg.Temperature,
 		MaxTokens:         cfg.MaxTokens,
 		MaxToolIterations: subagentMaxIterations,
+		ContextWindow:     cfg.ContextWindow,
+		Compaction:        cfg.Compaction,
 		SystemPrompt:      nemo.ResolveSystemPrompt(cfg.SystemPrompt) + "\n\n" + subagentAddendum,
 	}
 	ag.Tools = append(ag.Tools, nemo.NewSubagentTool(sub))
@@ -523,7 +529,7 @@ func main() {
 		baseCtx := nemo.WithDisplay(context.Background(), onDiff)
 		// A task turn is unbounded: only a signal (or process exit) can end it.
 		turnCtx, cancel := context.WithCancel(baseCtx)
-		before := len(s.Messages)
+		cp := s.Checkpoint()
 		uBefore := s.Usage
 
 		runDone := make(chan error, 1)
@@ -547,7 +553,7 @@ func main() {
 			// Drop a partial exchange (e.g. tool_calls without their
 			// results); the process exits anyway, but nothing half-
 			// finished is left in the session.
-			s.Messages = s.Messages[:before]
+			s.Rollback(cp)
 			if interrupted {
 				fmt.Fprintln(os.Stderr, "\n[interrupted; turn dropped]")
 			} else {
@@ -618,7 +624,7 @@ func main() {
 		// write/edit can print diffs without a special result channel.
 		baseCtx := nemo.WithDisplay(context.Background(), onDiff)
 		turnCtx, cancel := context.WithTimeout(baseCtx, 60*time.Minute)
-		before := len(s.Messages)
+		cp := s.Checkpoint()
 		uBefore := s.Usage
 
 		runDone := make(chan error, 1)
@@ -648,7 +654,7 @@ func main() {
 		if err != nil {
 			// Drop a partial exchange (e.g. tool_calls without their
 			// results) so the history stays valid for the next turn.
-			s.Messages = s.Messages[:before]
+			s.Rollback(cp)
 			if interrupted {
 				fmt.Fprintln(os.Stderr, "\n[interrupted; turn dropped]")
 			} else {
