@@ -4,12 +4,22 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -608,5 +618,297 @@ func TestValidateListenAddrAndStartupWarnings(t *testing.T) {
 		if !strings.Contains(errOut3.String(), "plain HTTP") {
 			t.Fatalf("expected plain HTTP warning on non-loopback bind, got:\n%s", errOut3.String())
 		}
+	}
+}
+
+func writeSelfSignedCert(t *testing.T) (certFile, keyFile string, roots *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile = filepath.Join(dir, "cert.pem")
+	keyFile = filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots = x509.NewCertPool()
+	roots.AddCert(cert)
+	return certFile, keyFile, roots
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+func TestListenAndServeTLS(t *testing.T) {
+	certFile, keyFile, roots := writeSelfSignedCert(t)
+	srv, err := NewServer(funcRunner{fn: func(
+		context.Context, *nemo.Session, string,
+		func(string), func(string), func(string),
+		func(string, string, string),
+		func(string, string, string, bool, string),
+	) error {
+		return nil
+	}}, ServerOptions{}) // no auth so startup also emits the DNS-rebinding warning
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errOut lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		// Bind the wildcard address so the listener is non-loopback; this is
+		// what makes the "plain HTTP" warning suppression meaningful.
+		done <- srv.ListenAndServeTLS(ctx, "0.0.0.0:0", certFile, keyFile, &out, &errOut)
+	}()
+
+	baseURL := ""
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("server exited before reporting an https URL: %v; stdout=%q stderr=%q", err, out.String(), errOut.String())
+		default:
+		}
+		text := out.String()
+		if i := strings.Index(text, "nemo: listening on https://"); i >= 0 {
+			rest := text[i+len("nemo: listening on "):]
+			if j := strings.IndexByte(rest, '\n'); j >= 0 {
+				baseURL = rest[:j]
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if baseURL == "" {
+		select {
+		case err := <-done:
+			t.Fatalf("server exited before reporting an https URL: %v; stdout=%q stderr=%q", err, out.String(), errOut.String())
+		default:
+		}
+		t.Fatalf("server did not report an https URL; stdout=%q stderr=%q", out.String(), errOut.String())
+	}
+	boundAddr := strings.TrimPrefix(baseURL, "https://")
+	_, port, err := net.SplitHostPort(boundAddr)
+	if err != nil {
+		t.Fatalf("parse bound address %q: %v", boundAddr, err)
+	}
+	// The wildcard bind is not a useful destination; connect over loopback,
+	// which is covered by the test certificate's IP SAN.
+	baseURL = "https://" + net.JoinHostPort("127.0.0.1", port)
+
+	tr := &http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: roots},
+		ForceAttemptHTTP2: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	resp, err := client.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("HTTPS GET / failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "<!doctype html>") {
+		t.Fatalf("HTTPS GET / = %d %q", resp.StatusCode, string(body))
+	}
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("HTTPS GET / used %s, want HTTP/2", resp.Proto)
+	}
+
+	// Exercise SSE flushing over HTTP/2, not just a regular response.
+	sseCtx, sseCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/events", nil)
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatalf("HTTPS GET /events failed: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK || sseResp.ProtoMajor != 2 {
+		sseResp.Body.Close()
+		t.Fatalf("HTTPS GET /events = %d over %s, want 200 over HTTP/2", sseResp.StatusCode, sseResp.Proto)
+	}
+	frames := readSSEFrames(t, sseResp.Body, func(f sseFrame) bool { return f.Event == "snapshot" })
+	sseResp.Body.Close()
+	if len(frames) == 0 || frames[len(frames)-1].Event != "snapshot" {
+		t.Fatalf("HTTPS /events did not deliver a snapshot frame: %+v", frames)
+	}
+
+	// The listener advertises TLS 1.2 minimum, so a TLS 1.1-only client must fail.
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort("127.0.0.1", port), &tls.Config{
+		RootCAs:    roots,
+		MaxVersion: tls.VersionTLS11,
+	})
+	if err == nil {
+		conn.Close()
+		t.Fatal("TLS 1.1 handshake succeeded, want TLS 1.2 minimum")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeTLS returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ListenAndServeTLS did not shut down")
+	}
+
+	// Read errOut only after shutdown so the startup writes are complete. The
+	// -no-auth warning proves errOut was actually written to; the absence of a
+	// plain-HTTP warning proves TLS suppresses it even on a non-loopback bind.
+	if !strings.Contains(errOut.String(), "DNS rebinding") {
+		t.Fatalf("expected -no-auth startup warning, got: %q", errOut.String())
+	}
+	if strings.Contains(errOut.String(), "plain HTTP") {
+		t.Fatalf("HTTPS startup emitted plain HTTP warning: %q", errOut.String())
+	}
+
+	// Empty certificate/key pairs are rejected before attempting to listen.
+	var ignored bytes.Buffer
+	for _, tc := range []struct {
+		name, cert, key string
+	}{
+		{"empty cert", "", keyFile},
+		{"empty key", certFile, ""},
+	} {
+		if err := srv.ListenAndServeTLS(context.Background(), "127.0.0.1:0", tc.cert, tc.key, &ignored, &ignored); err == nil {
+			t.Errorf("%s: ListenAndServeTLS succeeded, want error", tc.name)
+		}
+	}
+
+	// A malformed certificate fails while loading, before a listener is created.
+	bad := filepath.Join(t.TempDir(), "bad.pem")
+	if err := os.WriteFile(bad, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = srv.ListenAndServeTLS(context.Background(), "127.0.0.1:0", bad, keyFile, &ignored, &ignored)
+	if err == nil || !strings.Contains(err.Error(), "load TLS certificate") {
+		t.Fatalf("ListenAndServeTLS malformed certificate error = %v, want load TLS certificate error", err)
+	}
+}
+
+func TestListenAndServeTLSCombinedPEMFile(t *testing.T) {
+	certFile, keyFile, roots := writeSelfSignedCert(t)
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined := filepath.Join(t.TempDir(), "combined.pem")
+	if err := os.WriteFile(combined, append(certPEM, keyPEM...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(funcRunner{fn: func(
+		context.Context, *nemo.Session, string,
+		func(string), func(string), func(string),
+		func(string, string, string),
+		func(string, string, string, bool, string),
+	) error {
+		return nil
+	}}, ServerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errOut lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenAndServeTLS(ctx, "127.0.0.1:0", combined, combined, &out, &errOut)
+	}()
+
+	baseURL := ""
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("server exited before reporting an https URL: %v; stdout=%q stderr=%q", err, out.String(), errOut.String())
+		default:
+		}
+		text := out.String()
+		if i := strings.Index(text, "nemo: listening on https://"); i >= 0 {
+			rest := text[i+len("nemo: listening on "):]
+			if j := strings.IndexByte(rest, '\n'); j >= 0 {
+				baseURL = rest[:j]
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if baseURL == "" {
+		select {
+		case err := <-done:
+			t.Fatalf("server exited before reporting an https URL: %v; stdout=%q stderr=%q", err, out.String(), errOut.String())
+		default:
+		}
+		t.Fatalf("server did not report an https URL; stdout=%q stderr=%q", out.String(), errOut.String())
+	}
+
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("HTTPS GET / with combined PEM file failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTPS GET / = %d, want 200", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeTLS returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ListenAndServeTLS did not shut down")
 	}
 }

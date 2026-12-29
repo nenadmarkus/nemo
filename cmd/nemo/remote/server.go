@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -376,8 +377,30 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListenAndServe binds addr, prints startup information to out/errOut, serves
-// until ctx is cancelled, and performs a bounded graceful shutdown.
+// plain HTTP until ctx is cancelled, and performs a bounded graceful shutdown.
 func (s *Server) ListenAndServe(ctx context.Context, addr string, out, errOut io.Writer) error {
+	return s.listenAndServe(ctx, addr, nil, out, errOut)
+}
+
+// ListenAndServeTLS binds addr, loads the PEM certificate and private key, and
+// serves HTTPS until ctx is cancelled. TLS 1.2 is the minimum accepted version;
+// HTTP/2 is enabled automatically by net/http.
+func (s *Server) ListenAndServeTLS(ctx context.Context, addr, certFile, keyFile string, out, errOut io.Writer) error {
+	if certFile == "" || keyFile == "" {
+		return errors.New("TLS certificate and key files are required")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return fmt.Errorf("load TLS certificate: %w", err)
+	}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	return s.listenAndServe(ctx, addr, config, out, errOut)
+}
+
+func (s *Server) listenAndServe(ctx context.Context, addr string, tlsConfig *tls.Config, out, errOut io.Writer) error {
 	if err := ValidateListenAddr(addr); err != nil {
 		return err
 	}
@@ -385,19 +408,28 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string, out, errOut io
 	if err != nil {
 		return err
 	}
-	return s.Serve(ctx, ln, out, errOut)
+	return s.serve(ctx, ln, tlsConfig, out, errOut)
 }
 
 // Serve serves on an already-bound listener until ctx is cancelled.
 func (s *Server) Serve(ctx context.Context, ln net.Listener, out, errOut io.Writer) error {
+	return s.serve(ctx, ln, nil, out, errOut)
+}
+
+func (s *Server) serve(ctx context.Context, ln net.Listener, tlsConfig *tls.Config, out, errOut io.Writer) error {
 	bound := ln.Addr().String()
+	isTLS := tlsConfig != nil
+	protocol := "http"
+	if isTLS {
+		protocol = "https"
+	}
 	isLoopback := false
 	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp.IP != nil {
 		isLoopback = tcp.IP.IsLoopback()
 	}
 
 	if out != nil {
-		fmt.Fprintf(out, "nemo: listening on http://%s\n", bound)
+		fmt.Fprintf(out, "nemo: listening on %s://%s\n", protocol, bound)
 		if s.token != "" {
 			fmt.Fprintln(out, "nemo: authentication enabled (bearer token)")
 			fmt.Fprintf(out, "nemo: token=%s\n", s.token)
@@ -409,13 +441,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener, out, errOut io.Writ
 		if s.token == "" {
 			fmt.Fprintln(errOut, "warning: authentication is disabled (-no-auth); anyone able to reach this listener — including local users and browser pages via DNS rebinding even on loopback — can run commands via the agent")
 		}
-		if !isLoopback {
+		if !isLoopback && !isTLS {
 			fmt.Fprintf(errOut, "warning: listening on non-loopback address %s over plain HTTP; put behind TLS, Tailscale or a trusted tunnel\n", bound)
 		}
 	}
 
 	httpSrv := &http.Server{
 		Handler:           s.handler,
+		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -423,7 +456,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener, out, errOut io.Writ
 
 	serveErr := make(chan error, 1)
 	go func() {
-		err := httpSrv.Serve(ln)
+		var err error
+		if isTLS {
+			err = httpSrv.ServeTLS(ln, "", "")
+		} else {
+			err = httpSrv.Serve(ln)
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}

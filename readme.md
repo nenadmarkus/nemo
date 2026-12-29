@@ -224,6 +224,33 @@ commands (`POST /message`, `POST /cancel`). It cannot be combined with `-task`,
 nemo -config ~/.nemo/config.json -serve 127.0.0.1:8787
 ```
 
+To serve HTTPS directly, pass `-tls` with a PEM file containing both the
+certificate and its unencrypted private key:
+
+```
+nemo -config ~/.nemo/config.json -serve 100.64.0.2:8787 \
+  -tls combined.pem
+```
+
+For separate files, pass a comma-separated pair:
+
+```
+nemo -config ~/.nemo/config.json -serve 100.64.0.2:8787 \
+  -tls cert.pem,key.pem
+```
+
+If the whole `-tls` value names an existing file, it is treated as the
+combined certificate+key PEM. Otherwise it must contain exactly one comma: the
+value is split on that comma (spaces around the paths are ignored), both
+resulting files must exist, and a value with no comma or more than one comma
+is rejected. The existing-file check takes precedence, so a path containing a
+comma still works if that exact file exists. The listener speaks TLS 1.2+ with
+HTTP/2 and prints an `https://` URL.
+
+The certificate must be valid for the host/IP the client uses (including any
+IP SAN), and the browser must trust its issuer; a self-signed certificate
+works only after installing it as trusted on the client.
+
 By default, nemo generates a random 32-byte bearer token (64 lowercase hex
 characters), prints it once to stdout after binding, and requires
 `Authorization: Bearer <token>` on every API request. The token lives only in
@@ -237,8 +264,9 @@ rebinding can reach `127.0.0.1`.
 
 ### Deployment notes
 
-- **TLS & reverse proxies**: nemo serves plain HTTP; terminate TLS at a reverse
-  proxy, Tailscale, or SSH tunnel. Disable proxy response buffering for
+- **TLS & reverse proxies**: without `-tls`, nemo serves plain
+  HTTP; either enable native TLS or terminate TLS at a reverse proxy, Tailscale,
+  or SSH tunnel. Disable proxy response buffering for
   `/events` (nemo sends `X-Accel-Buffering: no` and 15-second SSE heartbeats),
   set proxy read/idle timeouts above 15 seconds, preserve the original `Host`
   header for cross-origin checks, and do not log the `Authorization` header.
@@ -251,4 +279,3 @@ rebinding can reach `127.0.0.1`.
 - **Fixed v0 limits**: 60-minute turn deadline; 1 MiB request body cap; bounded
   view (200 turns / 2 MiB; 1 MiB / 1024 items per turn); 4 MiB / 2048-event
   replay and per-client buffers; at most 16 concurrent SSE streams.
-

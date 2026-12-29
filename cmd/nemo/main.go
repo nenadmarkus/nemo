@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -303,12 +304,15 @@ func writeFinalAnswer(path, answer string) error {
 
 // validateFlags enforces mutually exclusive CLI mode flags before loading
 // config or starting a session.
-func validateFlags(serveAddr string, noAuth bool, task, outputPath string, plain bool) error {
+func validateFlags(serveAddr string, noAuth bool, tlsSpec, task, outputPath string, plain bool) error {
 	if outputPath != "" && task == "" {
 		return fmt.Errorf("--output requires --task")
 	}
 	if noAuth && serveAddr == "" {
 		return fmt.Errorf("--no-auth requires --serve")
+	}
+	if tlsSpec != "" && serveAddr == "" {
+		return fmt.Errorf("--tls requires --serve")
 	}
 	if serveAddr != "" {
 		if task != "" || outputPath != "" || plain {
@@ -321,6 +325,53 @@ func validateFlags(serveAddr string, noAuth bool, task, outputPath string, plain
 	return nil
 }
 
+// resolveTLSFiles maps the -tls value to a certificate and key path. If the
+// whole value names an existing file it is treated as a combined PEM file
+// holding both certificate and key. Otherwise the value must be
+// "cert.pem,key.pem", separated by a comma, naming two existing files.
+func resolveTLSFiles(spec string) (certFile, keyFile string, err error) {
+	info, statErr := os.Stat(spec)
+	if statErr == nil {
+		if info.IsDir() {
+			return "", "", fmt.Errorf("-tls %q is a directory", spec)
+		}
+		return spec, spec, nil
+	}
+	// A comma may separate two paths rather than name a single file. Some
+	// filesystems reject the joined "cert,key" string with errors other than
+	// ErrNotExist (e.g. ENAMETOOLONG or Windows ERROR_INVALID_NAME), so only
+	// surface other stat errors directly for single-file specs. For comma
+	// specs, the individual paths are stat'ed below.
+	if !errors.Is(statErr, os.ErrNotExist) && !strings.Contains(spec, ",") {
+		return "", "", fmt.Errorf("-tls %q: %w", spec, statErr)
+	}
+
+	cert, key, ok := strings.Cut(spec, ",")
+	if !ok {
+		return "", "", fmt.Errorf("TLS file %q does not exist; use -tls cert.pem,key.pem for separate files", spec)
+	}
+	cert, key = strings.TrimSpace(cert), strings.TrimSpace(key)
+	if cert == "" || key == "" {
+		return "", "", fmt.Errorf("-tls %q: expected cert.pem,key.pem with both paths non-empty", spec)
+	}
+	if strings.Contains(key, ",") {
+		return "", "", fmt.Errorf("-tls %q: expected exactly two paths separated by one comma", spec)
+	}
+	for _, f := range []struct{ kind, path string }{
+		{"certificate", cert},
+		{"key", key},
+	} {
+		info, statErr := os.Stat(f.path)
+		if statErr != nil {
+			return "", "", fmt.Errorf("TLS %s file %q: %w", f.kind, f.path, statErr)
+		}
+		if info.IsDir() {
+			return "", "", fmt.Errorf("TLS %s file %q is a directory", f.kind, f.path)
+		}
+	}
+	return cert, key, nil
+}
+
 func main() {
 	configPath := flag.String("config", "", "path to a JSON config file, or the JSON config text itself")
 	task := flag.String("task", "", "one-shot mode: run a single instruction and exit; "+
@@ -329,11 +380,22 @@ func main() {
 	plain := flag.Bool("plain", false, "use the plain line-based REPL instead of the TUI")
 	serveAddr := flag.String("serve", "", "headless HTTP/SSE remote control listen address (host:port)")
 	noAuth := flag.Bool("no-auth", false, "disable built-in bearer token authentication (requires -serve)")
+	tlsSpec := flag.String("tls", "", "enable HTTPS for -serve: combined cert+key PEM file, or cert.pem,key.pem for separate files")
 	flag.Parse()
 
-	if err := validateFlags(*serveAddr, *noAuth, *task, *outputPath, *plain); err != nil {
+	if err := validateFlags(*serveAddr, *noAuth, *tlsSpec, *task, *outputPath, *plain); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
+	}
+
+	var tlsCert, tlsKey string
+	if *tlsSpec != "" {
+		var err error
+		tlsCert, tlsKey, err = resolveTLSFiles(*tlsSpec)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
 	}
 
 	cfg, err := loadConfig(*configPath)
@@ -360,8 +422,14 @@ func main() {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if err := srv.ListenAndServe(ctx, *serveAddr, os.Stdout, os.Stderr); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
+		var serveErr error
+		if tlsCert != "" {
+			serveErr = srv.ListenAndServeTLS(ctx, *serveAddr, tlsCert, tlsKey, os.Stdout, os.Stderr)
+		} else {
+			serveErr = srv.ListenAndServe(ctx, *serveAddr, os.Stdout, os.Stderr)
+		}
+		if serveErr != nil {
+			fmt.Fprintln(os.Stderr, "error:", serveErr)
 			os.Exit(1)
 		}
 		return

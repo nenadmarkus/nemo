@@ -461,28 +461,105 @@ func TestTaskOutputFlag(t *testing.T) {
 }
 
 func TestValidateFlags(t *testing.T) {
-	if err := validateFlags("127.0.0.1:8787", false, "", "", false); err != nil {
+	if err := validateFlags("127.0.0.1:8787", false, "", "", "", false); err != nil {
 		t.Fatalf("valid -serve failed: %v", err)
 	}
-	if err := validateFlags("127.0.0.1:8787", true, "", "", false); err != nil {
+	if err := validateFlags("127.0.0.1:8787", true, "", "", "", false); err != nil {
 		t.Fatalf("valid -serve -no-auth failed: %v", err)
 	}
+	if err := validateFlags("127.0.0.1:8787", false, "cert.pem,key.pem", "", "", false); err != nil {
+		t.Fatalf("valid -serve with TLS files failed: %v", err)
+	}
 	cases := []struct {
-		name              string
-		serve             string
-		noAuth            bool
-		task, output      string
-		plain             bool
+		name         string
+		serve, tls   string
+		noAuth       bool
+		task, output string
+		plain        bool
 	}{
-		{"no-auth without serve", "", true, "", "", false},
-		{"serve with task", "127.0.0.1:8787", false, "hi", "", false},
-		{"serve with output", "127.0.0.1:8787", false, "hi", "out.md", false},
-		{"serve with plain", "127.0.0.1:8787", false, "", "", true},
-		{"bare port", ":8787", false, "", "", false},
-		{"url scheme", "http://127.0.0.1:8787", false, "", "", false},
+		{"no-auth without serve", "", "", true, "", "", false},
+		{"serve with task", "127.0.0.1:8787", "", false, "hi", "", false},
+		{"serve with output", "127.0.0.1:8787", "", false, "hi", "out.md", false},
+		{"serve with plain", "127.0.0.1:8787", "", false, "", "", true},
+		{"bare port", ":8787", "", false, "", "", false},
+		{"url scheme", "http://127.0.0.1:8787", "", false, "", "", false},
+		{"tls without serve", "", "cert.pem", false, "", "", false},
+		{"tls pair without serve", "", "cert.pem,key.pem", false, "", "", false},
 	}
 	for _, tc := range cases {
-		if err := validateFlags(tc.serve, tc.noAuth, tc.task, tc.output, tc.plain); err == nil {
+		if err := validateFlags(tc.serve, tc.noAuth, tc.tls, tc.task, tc.output, tc.plain); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+}
+
+func TestResolveTLSFiles(t *testing.T) {
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "cert.pem")
+	key := filepath.Join(dir, "key.pem")
+	combined := filepath.Join(dir, "combined.pem")
+	commaName := filepath.Join(dir, "odd,name.pem")
+	for path, content := range map[string]string{
+		cert:      "CERT",
+		key:       "KEY",
+		combined:  "CERT+KEY",
+		commaName: "CERT+KEY",
+	} {
+		mustWrite(t, path, content)
+	}
+	// Two individually valid filenames whose joined comma-separated form
+	// exceeds NAME_MAX. os.Stat on the whole spec may fail with ENAMETOOLONG
+	// rather than ErrNotExist; resolution must still split and find both.
+	// Relative names are required here: with absolute paths the joined value
+	// contains a slash, so each component stays under NAME_MAX and stat
+	// reports ENOENT instead, which would not exercise the non-ErrNotExist
+	// path.
+	longCert := strings.Repeat("c", 130) + ".pem"
+	longKey := strings.Repeat("k", 130) + ".pem"
+	mustWrite(t, filepath.Join(dir, longCert), "CERT")
+	mustWrite(t, filepath.Join(dir, longKey), "KEY")
+	t.Chdir(dir)
+	longSpec := longCert + "," + longKey
+
+	successCases := []struct {
+		name, spec, cert, key string
+	}{
+		{"combined file", combined, combined, combined},
+		{"existing file containing comma", commaName, commaName, commaName},
+		{"separate files", cert + "," + key, cert, key},
+		{"separate files with spaces", cert + " , " + key, cert, key},
+	}
+	if _, statErr := os.Stat(longSpec); statErr == nil || errors.Is(statErr, os.ErrNotExist) {
+		t.Logf("filesystem does not reject joined long name %q with a non-ErrNotExist error: %v", longSpec, statErr)
+	} else {
+		successCases = append(successCases, struct {
+			name, spec, cert, key string
+		}{"separate long filenames", longSpec, longCert, longKey})
+	}
+	for _, tc := range successCases {
+		gotCert, gotKey, err := resolveTLSFiles(tc.spec)
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.name, err)
+			continue
+		}
+		if gotCert != tc.cert || gotKey != tc.key {
+			t.Errorf("%s: got (%q, %q), want (%q, %q)", tc.name, gotCert, gotKey, tc.cert, tc.key)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, spec string
+	}{
+		{"missing single file", filepath.Join(dir, "missing.pem")},
+		{"missing file in pair", cert + "," + filepath.Join(dir, "missing.pem")},
+		{"empty cert path", "," + key},
+		{"empty key path", cert + ","},
+		{"three paths", cert + "," + key + "," + combined},
+		{"directory", dir},
+		{"directory in pair", dir + "," + key},
+		{"directory as key in pair", cert + "," + dir},
+	} {
+		if _, _, err := resolveTLSFiles(tc.spec); err == nil {
 			t.Errorf("%s: expected error, got nil", tc.name)
 		}
 	}
