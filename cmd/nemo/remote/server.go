@@ -379,7 +379,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 // ListenAndServe binds addr, prints startup information to out/errOut, serves
 // plain HTTP until ctx is cancelled, and performs a bounded graceful shutdown.
 func (s *Server) ListenAndServe(ctx context.Context, addr string, out, errOut io.Writer) error {
-	return s.listenAndServe(ctx, addr, nil, out, errOut)
+	return s.listenAndServe(ctx, addr, nil, false, out, errOut)
 }
 
 // ListenAndServeTLS binds addr, loads the PEM certificate and private key, and
@@ -393,14 +393,10 @@ func (s *Server) ListenAndServeTLS(ctx context.Context, addr, certFile, keyFile 
 	if err != nil {
 		return fmt.Errorf("load TLS certificate: %w", err)
 	}
-	config := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	}
-	return s.listenAndServe(ctx, addr, config, out, errOut)
+	return s.listenAndServe(ctx, addr, tlsConfigForCertificate(cert), false, out, errOut)
 }
 
-func (s *Server) listenAndServe(ctx context.Context, addr string, tlsConfig *tls.Config, out, errOut io.Writer) error {
+func (s *Server) listenAndServe(ctx context.Context, addr string, tlsConfig *tls.Config, selfSignedTLS bool, out, errOut io.Writer) error {
 	if err := ValidateListenAddr(addr); err != nil {
 		return err
 	}
@@ -408,15 +404,15 @@ func (s *Server) listenAndServe(ctx context.Context, addr string, tlsConfig *tls
 	if err != nil {
 		return err
 	}
-	return s.serve(ctx, ln, tlsConfig, out, errOut)
+	return s.serve(ctx, ln, tlsConfig, selfSignedTLS, out, errOut)
 }
 
 // Serve serves on an already-bound listener until ctx is cancelled.
 func (s *Server) Serve(ctx context.Context, ln net.Listener, out, errOut io.Writer) error {
-	return s.serve(ctx, ln, nil, out, errOut)
+	return s.serve(ctx, ln, nil, false, out, errOut)
 }
 
-func (s *Server) serve(ctx context.Context, ln net.Listener, tlsConfig *tls.Config, out, errOut io.Writer) error {
+func (s *Server) serve(ctx context.Context, ln net.Listener, tlsConfig *tls.Config, selfSignedTLS bool, out, errOut io.Writer) error {
 	bound := ln.Addr().String()
 	isTLS := tlsConfig != nil
 	protocol := "http"
@@ -440,6 +436,9 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, tlsConfig *tls.Conf
 	if errOut != nil {
 		if s.token == "" {
 			fmt.Fprintln(errOut, "warning: authentication is disabled (-no-auth); anyone able to reach this listener — including local users and browser pages via DNS rebinding even on loopback — can run commands via the agent")
+		}
+		if selfSignedTLS {
+			fmt.Fprintln(errOut, "warning: using an ephemeral self-signed TLS certificate; clients must trust it or skip certificate verification")
 		}
 		if !isLoopback && !isTLS {
 			fmt.Fprintf(errOut, "warning: listening on non-loopback address %s over plain HTTP; put behind TLS, Tailscale or a trusted tunnel\n", bound)

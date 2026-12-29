@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -470,6 +471,9 @@ func TestValidateFlags(t *testing.T) {
 	if err := validateFlags("127.0.0.1:8787", false, "cert.pem,key.pem", "", "", false); err != nil {
 		t.Fatalf("valid -serve with TLS files failed: %v", err)
 	}
+	if err := validateFlags("127.0.0.1:8787", false, selfSignedTLSSentinel, "", "", false); err != nil {
+		t.Fatalf("valid -serve with self-signed TLS failed: %v", err)
+	}
 	cases := []struct {
 		name         string
 		serve, tls   string
@@ -490,6 +494,9 @@ func TestValidateFlags(t *testing.T) {
 		if err := validateFlags(tc.serve, tc.noAuth, tc.tls, tc.task, tc.output, tc.plain); err == nil {
 			t.Errorf("%s: expected error, got nil", tc.name)
 		}
+	}
+	if err := validateFlags("", false, selfSignedTLSSentinel, "", "", false); err == nil || strings.Contains(err.Error(), "\x00") {
+		t.Fatalf("validateFlags with self-signed TLS and no -serve = %v, want an error without the internal sentinel", err)
 	}
 }
 
@@ -561,6 +568,70 @@ func TestResolveTLSFiles(t *testing.T) {
 	} {
 		if _, _, err := resolveTLSFiles(tc.spec); err == nil {
 			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+}
+
+func TestNormalizeTLSArgs(t *testing.T) {
+	newFlagSet := func() *flag.FlagSet {
+		fs := flag.NewFlagSet("nemo", flag.ContinueOnError)
+		fs.String("config", "", "")
+		fs.String("task", "", "")
+		fs.String("output", "", "")
+		fs.Bool("plain", false, "")
+		fs.String("serve", "", "")
+		fs.Bool("no-auth", false, "")
+		fs.String("tls", "", "")
+		return fs
+	}
+	fs := newFlagSet()
+
+	selfSigned := "-tls=" + selfSignedTLSSentinel
+	cases := []struct {
+		name     string
+		in, want []string
+	}{
+		{"bare at end", []string{"-serve", "127.0.0.1:8787", "-tls"}, []string{"-serve", "127.0.0.1:8787", selfSigned}},
+		{"bare before another flag", []string{"-tls", "-no-auth"}, []string{selfSigned, "-no-auth"}},
+		{"bare double dash", []string{"--tls"}, []string{"--tls=" + selfSignedTLSSentinel}},
+		{"bare before terminator", []string{"-tls", "--"}, []string{selfSigned, "--"}},
+		{"empty equals", []string{"-tls="}, []string{"-tls="}},
+		{"empty argument", []string{"-tls", ""}, []string{"-tls", ""}},
+		{"path argument", []string{"-tls", "cert.pem"}, []string{"-tls", "cert.pem"}},
+		{"single dash argument", []string{"-tls", "-"}, []string{"-tls", "-"}},
+		{"comma pair argument", []string{"-tls", "cert.pem,key.pem"}, []string{"-tls", "cert.pem,key.pem"}},
+		{"equals path", []string{"-tls=cert.pem"}, []string{"-tls=cert.pem"}},
+		{"literal tls as task value", []string{"-task", "-tls", "-no-auth"}, []string{"-task", "-tls", "-no-auth"}},
+		{"bool before bare tls", []string{"-plain", "-tls"}, []string{"-plain", selfSigned}},
+		{"after terminator", []string{"--", "-tls"}, []string{"--", "-tls"}},
+		{"after positional", []string{"file", "-tls"}, []string{"file", "-tls"}},
+	}
+	for _, tc := range cases {
+		if got := normalizeTLSArgs(fs, tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: normalizeTLSArgs(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"bare at end", []string{"-serve", "127.0.0.1:8787", "-tls"}, selfSignedTLSSentinel},
+		{"bare before another flag", []string{"-serve", "127.0.0.1:8787", "-tls", "-no-auth"}, selfSignedTLSSentinel},
+		{"empty equals disables TLS", []string{"-tls="}, ""},
+		{"empty argument disables TLS", []string{"-serve", "127.0.0.1:8787", "-tls", ""}, ""},
+		{"single dash is a path", []string{"-tls", "-"}, "-"},
+		{"comma pair", []string{"-tls", "cert.pem,key.pem"}, "cert.pem,key.pem"},
+		{"bare before terminator", []string{"-tls", "--"}, selfSignedTLSSentinel},
+	} {
+		fs := newFlagSet()
+		if err := fs.Parse(normalizeTLSArgs(fs, tc.args)); err != nil {
+			t.Errorf("%s: Parse failed: %v", tc.name, err)
+			continue
+		}
+		if got := fs.Lookup("tls").Value.String(); got != tc.want {
+			t.Errorf("%s: parsed -tls = %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }

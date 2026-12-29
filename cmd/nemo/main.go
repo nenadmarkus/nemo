@@ -372,6 +372,70 @@ func resolveTLSFiles(spec string) (certFile, keyFile string, err error) {
 	return cert, key, nil
 }
 
+// selfSignedTLSSentinel marks a bare -tls after argument normalization. It
+// contains a NUL, which cannot appear in a real path.
+const selfSignedTLSSentinel = "\x00self-signed"
+
+// normalizeTLSArgs rewrites a bare -tls (no following path) to
+// -tls=<sentinel>, which flag.Parse can accept as a value. It follows the
+// flag package's flag/value pairing so a literal "-tls" used as another
+// flag's value is left intact, and it leaves all other arguments untouched.
+func normalizeTLSArgs(fs *flag.FlagSet, args []string) []string {
+	out := make([]string, 0, len(args)+1)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			out = append(out, args[i:]...)
+			break
+		}
+		body := arg[1:]
+		if strings.HasPrefix(body, "-") {
+			body = body[1:]
+		}
+		if body == "" || body[0] == '-' || body[0] == '=' {
+			out = append(out, args[i:]...)
+			break
+		}
+		name, _, hasValue := strings.Cut(body, "=")
+		f := fs.Lookup(name)
+		if f == nil {
+			out = append(out, args[i:]...)
+			break
+		}
+		if name == "tls" {
+			if hasValue {
+				out = append(out, arg)
+				continue
+			}
+			if i+1 < len(args) && (args[i+1] == "" || args[i+1] == "-" || !strings.HasPrefix(args[i+1], "-")) {
+				out = append(out, arg, args[i+1])
+				i++
+			} else {
+				out = append(out, arg+"="+selfSignedTLSSentinel)
+			}
+			continue
+		}
+		out = append(out, arg)
+		if hasValue {
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		// Value-taking flag: keep its argument paired so a literal "-tls"
+		// passed as that value is not rewritten.
+		if i+1 < len(args) {
+			i++
+			out = append(out, args[i])
+		}
+	}
+	return out
+}
+
 func main() {
 	configPath := flag.String("config", "", "path to a JSON config file, or the JSON config text itself")
 	task := flag.String("task", "", "one-shot mode: run a single instruction and exit; "+
@@ -380,16 +444,17 @@ func main() {
 	plain := flag.Bool("plain", false, "use the plain line-based REPL instead of the TUI")
 	serveAddr := flag.String("serve", "", "headless HTTP/SSE remote control listen address (host:port)")
 	noAuth := flag.Bool("no-auth", false, "disable built-in bearer token authentication (requires -serve)")
-	tlsSpec := flag.String("tls", "", "enable HTTPS for -serve: combined cert+key PEM file, or cert.pem,key.pem for separate files")
-	flag.Parse()
+	tlsSpec := flag.String("tls", "", "enable HTTPS for -serve: combined cert+key PEM file, cert.pem,key.pem for separate files, or no value for a self-signed certificate")
+	flag.CommandLine.Parse(normalizeTLSArgs(flag.CommandLine, os.Args[1:]))
 
 	if err := validateFlags(*serveAddr, *noAuth, *tlsSpec, *task, *outputPath, *plain); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 
+	selfSignedTLS := *tlsSpec == selfSignedTLSSentinel
 	var tlsCert, tlsKey string
-	if *tlsSpec != "" {
+	if *tlsSpec != "" && !selfSignedTLS {
 		var err error
 		tlsCert, tlsKey, err = resolveTLSFiles(*tlsSpec)
 		if err != nil {
@@ -423,7 +488,9 @@ func main() {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		var serveErr error
-		if tlsCert != "" {
+		if selfSignedTLS {
+			serveErr = srv.ListenAndServeSelfSignedTLS(ctx, *serveAddr, os.Stdout, os.Stderr)
+		} else if tlsCert != "" {
 			serveErr = srv.ListenAndServeTLS(ctx, *serveAddr, tlsCert, tlsKey, os.Stdout, os.Stderr)
 		} else {
 			serveErr = srv.ListenAndServe(ctx, *serveAddr, os.Stdout, os.Stderr)

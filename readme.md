@@ -224,8 +224,26 @@ commands (`POST /message`, `POST /cancel`). It cannot be combined with `-task`,
 nemo -config ~/.nemo/config.json -serve 127.0.0.1:8787
 ```
 
-To serve HTTPS directly, pass `-tls` with a PEM file containing both the
-certificate and its unencrypted private key:
+To serve HTTPS directly, pass `-tls`. A bare `-tls` (with no following value,
+at the end of the command line or immediately followed by another flag)
+generates an ephemeral self-signed ECDSA certificate on every startup:
+
+```
+nemo -config ~/.nemo/config.json -serve 127.0.0.1:8787 -tls
+```
+
+The generated certificate covers `localhost`, `127.0.0.1`, `::1`, the machine
+hostname, and the host or IP named in `-serve` (wildcard binds such as
+`0.0.0.0` are skipped). It is kept in memory and never written to disk.
+Clients must trust it or skip certificate verification; because it is
+regenerated on each restart, a browser exception is expected.
+
+`-tls ""` and `-tls=` leave TLS disabled (plain HTTP), matching the previous
+behavior for wrapper scripts. Use the `-tls=PATH` form when a path starts with
+`-`.
+
+With a non-empty value, `-tls` names PEM files. A single existing file is
+treated as a combined certificate+key PEM:
 
 ```
 nemo -config ~/.nemo/config.json -serve 100.64.0.2:8787 \
@@ -239,8 +257,7 @@ nemo -config ~/.nemo/config.json -serve 100.64.0.2:8787 \
   -tls cert.pem,key.pem
 ```
 
-If the whole `-tls` value names an existing file, it is treated as the
-combined certificate+key PEM. Otherwise it must contain exactly one comma: the
+If the value is not an existing file, it must contain exactly one comma: the
 value is split on that comma (spaces around the paths are ignored), both
 resulting files must exist, and a value with no comma or more than one comma
 is rejected. The existing-file check takes precedence, so a path containing a
