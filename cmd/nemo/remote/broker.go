@@ -461,6 +461,9 @@ func (b *Broker) closeOpenStream(act *activeTurn) {
 					Item:  itemID,
 					Delta: hold,
 				}, 96+len(act.id)+len(itemID)+cost)
+			} else {
+				b.triggerTurnTruncation(act, true)
+				return
 			}
 		}
 		rec.turn.Items[rec.openStream].Text = rec.streamText.String()
@@ -671,6 +674,9 @@ func (b *Broker) onDelta(turnID, kind string, textCap int, delta string) {
 		}
 	} else {
 		b.closeOpenStream(act)
+		if rec.turn.Truncated {
+			return
+		}
 		if len(rec.turn.Items) >= b.maxTurnItems {
 			b.triggerTurnTruncation(act, false)
 			return
@@ -763,6 +769,9 @@ func (b *Broker) onSingleTextItem(turnID, kind, eventType string, textCap int, t
 		return
 	}
 	b.closeOpenStream(act)
+	if rec.turn.Truncated {
+		return
+	}
 
 	val, truncated := truncateUTF8Included(text, textCap, TruncationMarker)
 	if len(rec.turn.Items) >= b.maxTurnItems {
@@ -786,9 +795,10 @@ func (b *Broker) onSingleTextItem(turnID, kind, eventType string, textCap int, t
 	b.viewBytes += cost
 
 	b.emit(eventType, TextEvent{
-		Turn: act.id,
-		Item: itemID,
-		Text: val,
+		Turn:      act.id,
+		Item:      itemID,
+		Text:      val,
+		Truncated: truncated,
 	}, 96+len(act.id)+len(itemID)+jsonStringCost(val))
 	b.trimViewIfNeeded()
 }
@@ -809,6 +819,14 @@ func (b *Broker) onToolStart(turnID, callID, name, args string) {
 		return
 	}
 	b.closeOpenStream(act)
+	if rec.turn.Truncated {
+		act.openTools = append(act.openTools, pendingTool{
+			callID:  callID,
+			name:    name,
+			itemIdx: -1,
+		})
+		return
+	}
 
 	viewArgs, truncated := truncateUTF8Included(args, MaxToolArgsBytes, TruncationMarker)
 	if len(rec.turn.Items) >= b.maxTurnItems {
@@ -852,11 +870,12 @@ func (b *Broker) onToolStart(turnID, callID, name, args string) {
 	b.viewBytes += cost
 
 	b.emit("toolStart", ToolStartEvent{
-		Turn:   act.id,
-		Item:   itemID,
-		CallID: callID,
-		Name:   name,
-		Args:   viewArgs,
+		Turn:      act.id,
+		Item:      itemID,
+		CallID:    callID,
+		Name:      name,
+		Args:      viewArgs,
+		Truncated: truncated,
 	}, cost)
 	b.trimViewIfNeeded()
 }
@@ -916,12 +935,13 @@ func (b *Broker) onToolEnd(turnID, callID, name string, ok bool, detail string) 
 	}
 
 	b.emit("toolEnd", ToolEndEvent{
-		Turn:   act.id,
-		Item:   pt.itemID,
-		CallID: callID,
-		Name:   name,
-		Status: status,
-		Detail: viewDetail,
+		Turn:      act.id,
+		Item:      pt.itemID,
+		CallID:    callID,
+		Name:      name,
+		Status:    status,
+		Detail:    viewDetail,
+		Truncated: item.Truncated,
 	}, 128+len(act.id)+len(pt.itemID)+jsonStringCost(callID)+jsonStringCost(name)+jsonStringCost(viewDetail))
 	b.trimViewIfNeeded()
 }

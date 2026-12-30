@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,11 @@ func TestSelfSignedCertificate(t *testing.T) {
 		}
 		if err := leaf.VerifyHostname(tc.notHost); err == nil {
 			t.Errorf("%s: VerifyHostname(%q) succeeded, want error", tc.addr, tc.notHost)
+		}
+		if hostname, err := os.Hostname(); err == nil && hostname != "" {
+			if err := leaf.VerifyHostname(hostname); err != nil {
+				t.Errorf("%s: VerifyHostname(os.Hostname=%q) failed: %v", tc.addr, hostname, err)
+			}
 		}
 		if err := leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature); err != nil {
 			t.Errorf("%s: self-signature does not verify: %v", tc.addr, err)
@@ -198,5 +204,133 @@ func TestListenAndServeSelfSignedTLS(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("ListenAndServeSelfSignedTLS did not shut down")
+	}
+}
+
+func TestListenAndServeSelfSignedTLSAuthHTTP2SSEAndErrors(t *testing.T) {
+	// Invalid address rejected before generating cert or listening.
+	srvErr := newTLSStubServer(t)
+	defer srvErr.Broker().Shutdown(time.Second, 0)
+	if err := srvErr.ListenAndServeSelfSignedTLS(context.Background(), ":8787", nil, nil); err == nil {
+		t.Fatal("expected invalid addr error for ListenAndServeSelfSignedTLS")
+	}
+
+	// Authenticated HTTP/2 SSE + TLS 1.1 rejection.
+	tok, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(funcRunner{fn: func(
+		context.Context, *nemo.Session, string,
+		func(string), func(string), func(string),
+		func(string, string, string),
+		func(string, string, string, bool, string),
+	) error {
+		return nil
+	}}, ServerOptions{Token: tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errOut lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenAndServeSelfSignedTLS(ctx, "127.0.0.1:0", &out, &errOut)
+	}()
+
+	baseURL := ""
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		text := out.String()
+		if i := strings.Index(text, "nemo: listening on https://"); i >= 0 {
+			rest := text[i+len("nemo: listening on "):]
+			if j := strings.IndexByte(rest, '\n'); j >= 0 {
+				baseURL = rest[:j]
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if baseURL == "" {
+		t.Fatalf("did not log https URL: out=%q err=%q", out.String(), errOut.String())
+	}
+	boundAddr := strings.TrimPrefix(baseURL, "https://")
+
+	tr := &http.Transport{
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		ForceAttemptHTTP2: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+
+	// Unauthenticated /events -> 401.
+	r401, err := client.Get(baseURL + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r401.Body.Close()
+	if r401.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated HTTPS /events = %d, want 401", r401.StatusCode)
+	}
+
+	// Authenticated HTTP/2 SSE delivers snapshot.
+	sseCtx, sseCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tok)
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatalf("authenticated HTTPS /events failed: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK || sseResp.ProtoMajor != 2 {
+		sseResp.Body.Close()
+		t.Fatalf("authenticated HTTPS /events = %d over %s, want 200 HTTP/2", sseResp.StatusCode, sseResp.Proto)
+	}
+	frames := readSSEFrames(t, sseResp.Body, func(f sseFrame) bool { return f.Event == "snapshot" })
+	sseResp.Body.Close()
+	if len(frames) == 0 || frames[0].Event != "snapshot" {
+		t.Fatalf("expected snapshot frame over HTTP/2 SSE, got %+v", frames)
+	}
+
+	// TLS 1.1 client must be rejected.
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", boundAddr, &tls.Config{
+		InsecureSkipVerify: true,
+		MaxVersion:         tls.VersionTLS11,
+	})
+	if err == nil {
+		conn.Close()
+		t.Fatal("TLS 1.1 handshake succeeded on self-signed server, want rejection")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeSelfSignedTLS returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ListenAndServeSelfSignedTLS did not shut down")
+	}
+}
+
+func TestListenAndServeTLSInvalidAddrAndPortInUse(t *testing.T) {
+	certFile, keyFile, _ := writeSelfSignedCert(t)
+	srv := newTLSStubServer(t)
+	defer srv.Broker().Shutdown(time.Second, 0)
+
+	if err := srv.ListenAndServeTLS(context.Background(), ":8787", certFile, keyFile, nil, nil); err == nil {
+		t.Fatal("expected invalid addr error from ListenAndServeTLS")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	if err := srv.ListenAndServeTLS(context.Background(), ln.Addr().String(), certFile, keyFile, nil, nil); err == nil {
+		t.Fatal("expected port-in-use error from ListenAndServeTLS")
 	}
 }

@@ -912,3 +912,616 @@ func TestListenAndServeTLSCombinedPEMFile(t *testing.T) {
 		t.Fatal("ListenAndServeTLS did not shut down")
 	}
 }
+
+func TestListenAndServeDirectAndErrors(t *testing.T) {
+	noop := funcRunner{fn: func(
+		context.Context, *nemo.Session, string,
+		func(string), func(string), func(string),
+		func(string, string, string),
+		func(string, string, string, bool, string),
+	) error {
+		return nil
+	}}
+
+	t.Run("binds, logs URL, serves request, shuts down cleanly", func(t *testing.T) {
+		srv, err := NewServer(noop, ServerOptions{ShutdownGrace: 200 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var out, errOut lockedBuffer
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.ListenAndServe(ctx, "127.0.0.1:0", &out, &errOut)
+		}()
+
+		baseURL := ""
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			text := out.String()
+			if i := strings.Index(text, "nemo: listening on http://"); i >= 0 {
+				rest := text[i+len("nemo: listening on "):]
+				if j := strings.IndexByte(rest, '\n'); j >= 0 {
+					baseURL = rest[:j]
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if baseURL == "" {
+			t.Fatalf("server did not log http URL; out=%q err=%q", out.String(), errOut.String())
+		}
+
+		resp, err := http.Get(baseURL + "/")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET / failed: %v %v", resp, err)
+		}
+		resp.Body.Close()
+
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("ListenAndServe returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ListenAndServe did not shut down")
+		}
+	})
+
+	t.Run("invalid addr, already-bound addr, nil out/errOut", func(t *testing.T) {
+		srv1, _ := NewServer(noop, ServerOptions{})
+		if err := srv1.ListenAndServe(context.Background(), ":8787", nil, nil); err == nil {
+			t.Fatal("expected invalid addr error")
+		}
+		srv1.Broker().Shutdown(time.Second, 0)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		srv2, _ := NewServer(noop, ServerOptions{})
+		if err := srv2.ListenAndServe(context.Background(), ln.Addr().String(), nil, nil); err == nil {
+			t.Fatal("expected already-bound error")
+		}
+		srv2.Broker().Shutdown(time.Second, 0)
+
+		// nil out and errOut with cancelled ctx must not panic.
+		srv3, _ := NewServer(noop, ServerOptions{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := srv3.ListenAndServe(ctx, "127.0.0.1:0", nil, nil); err != nil {
+			t.Fatalf("ListenAndServe with nil writers: %v", err)
+		}
+	})
+
+	t.Run("IPv6 loopback emits no plain-HTTP warning", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		tok, _ := GenerateToken()
+		srv, _ := NewServer(noop, ServerOptions{Token: tok})
+		var out, errOut bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := srv.Serve(ctx, ln, &out, &errOut); err != nil {
+			t.Fatalf("Serve IPv6 loopback failed: %v", err)
+		}
+		if strings.Contains(errOut.String(), "plain HTTP") {
+			t.Fatalf("IPv6 loopback emitted plain HTTP warning: %q", errOut.String())
+		}
+	})
+
+	t.Run("unexpected listener error in serve returns error and shuts down broker", func(t *testing.T) {
+		srv, _ := NewServer(noop, ServerOptions{})
+		errLn := &failingListener{err: fmt.Errorf("accept exploded")}
+		err := srv.Serve(context.Background(), errLn, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "accept exploded") {
+			t.Fatalf("want accept error, got %v", err)
+		}
+		// Broker must have been shut down.
+		if _, err := srv.Broker().StartTurn(context.Background(), "after"); err != ErrShuttingDown {
+			t.Fatalf("expected broker shut down after listener error, got %v", err)
+		}
+	})
+}
+
+type failingListener struct {
+	err error
+}
+
+func (l *failingListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l *failingListener) Close() error              { return nil }
+func (l *failingListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}
+}
+
+func TestServerMessageCancelDecodeAuthAndCrossOrigin(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var blockMu sync.Mutex
+	shouldBlock := false
+
+	runner := funcRunner{fn: func(
+		ctx context.Context, s *nemo.Session, msg string,
+		onR, onC, onS func(string),
+		onTS func(string, string, string),
+		onTE func(string, string, string, bool, string),
+	) error {
+		blockMu.Lock()
+		blk := shouldBlock
+		blockMu.Unlock()
+		if blk {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		onC("ok")
+		return nil
+	}}
+
+	tok, _ := GenerateToken()
+	srv, err := NewServer(runner, ServerOptions{Token: tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Broker().Shutdown(time.Second, 0)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, path, body, auth, ct string, extraHeaders map[string]string) *http.Response {
+		t.Helper()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	assertAPISecurityHeaders := func(t *testing.T, h http.Header) {
+		t.Helper()
+		if h.Get("Cache-Control") != "no-store" ||
+			h.Get("X-Content-Type-Options") != "nosniff" ||
+			h.Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("missing API security headers: %+v", h)
+		}
+	}
+
+	t.Run("auth schemes, case-insensitive Bearer, query token on POST", func(t *testing.T) {
+		// Case-insensitive bearer accepted.
+		for _, scheme := range []string{"bearer", "BEARER", "BeArEr"} {
+			resp := doReq("POST", "/cancel", `{"turn":"nope"}`, scheme+" "+tok, "application/json", nil)
+			assertAPISecurityHeaders(t, resp.Header)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusConflict {
+				t.Fatalf("scheme %q: want 409 (passed auth), got %d", scheme, resp.StatusCode)
+			}
+		}
+		// Invalid auth headers -> 401.
+		for _, badAuth := range []string{"Basic abc", "Bearer", "Bearer ", "Bearer  " + tok} {
+			resp := doReq("POST", "/message", `{"prompt":"hi"}`, badAuth, "application/json", nil)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("auth %q: want 401, got %d", badAuth, resp.StatusCode)
+			}
+		}
+		// ?token= on POST /message and POST /cancel -> 400.
+		for _, p := range []string{"/message?token=" + tok, "/cancel?token=" + tok} {
+			resp := doReq("POST", p, `{}`, "Bearer "+tok, "application/json", nil)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("POST %s: want 400, got %d", p, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("cross-origin, same-origin, unauthenticated cross-origin 403 before 401, 405 methods", func(t *testing.T) {
+		// Cross-origin POST /cancel -> 403.
+		r1 := doReq("POST", "/cancel", `{"turn":"t1"}`, "Bearer "+tok, "application/json", map[string]string{
+			"Origin":         "https://evil.example",
+			"Sec-Fetch-Site": "cross-site",
+		})
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-origin POST /cancel: want 403, got %d", r1.StatusCode)
+		}
+
+		// Origin-only cross-origin (no Sec-Fetch-Site) -> 403.
+		r2 := doReq("POST", "/message", `{"prompt":"hi"}`, "Bearer "+tok, "application/json", map[string]string{
+			"Origin": "https://evil.example",
+		})
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusForbidden {
+			t.Fatalf("Origin-only cross-origin POST /message: want 403, got %d", r2.StatusCode)
+		}
+
+		// Unauthenticated cross-origin -> 403 before 401.
+		r3 := doReq("POST", "/message", `{"prompt":"hi"}`, "", "application/json", map[string]string{
+			"Origin":         "https://evil.example",
+			"Sec-Fetch-Site": "cross-site",
+		})
+		r3.Body.Close()
+		if r3.StatusCode != http.StatusForbidden {
+			t.Fatalf("unauthenticated cross-origin: want 403 before 401, got %d", r3.StatusCode)
+		}
+
+		// Same-origin POST /message -> 202.
+		r4 := doReq("POST", "/message", `{"prompt":"same-origin"}`, "Bearer "+tok, "application/json", map[string]string{
+			"Origin":         ts.URL,
+			"Sec-Fetch-Site": "same-origin",
+		})
+		r4.Body.Close()
+		if r4.StatusCode != http.StatusAccepted {
+			t.Fatalf("same-origin POST /message: want 202, got %d", r4.StatusCode)
+		}
+		time.Sleep(30 * time.Millisecond)
+
+		// OPTIONS /message -> 405 with Allow: POST; POST / -> 405 with Allow: GET.
+		rOpt := doReq("OPTIONS", "/message", "", "", "", nil)
+		rOpt.Body.Close()
+		if rOpt.StatusCode != http.StatusMethodNotAllowed || rOpt.Header.Get("Allow") != "POST" {
+			t.Fatalf("OPTIONS /message: want 405 Allow:POST, got %d %q", rOpt.StatusCode, rOpt.Header.Get("Allow"))
+		}
+		rPostRoot := doReq("POST", "/", "", "", "", nil)
+		rPostRoot.Body.Close()
+		if rPostRoot.StatusCode != http.StatusMethodNotAllowed || rPostRoot.Header.Get("Allow") != "GET" {
+			t.Fatalf("POST /: want 405 Allow:GET, got %d %q", rPostRoot.StatusCode, rPostRoot.Header.Get("Allow"))
+		}
+	})
+
+	t.Run("decodeJSONBody edge cases on /message and /cancel", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			path   string
+			ct     string
+			body   string
+			status int
+		}{
+			{"missing content-type", "/message", "", `{"prompt":"hi"}`, http.StatusUnsupportedMediaType},
+			{"invalid content-type", "/message", ";;;", `{"prompt":"hi"}`, http.StatusUnsupportedMediaType},
+			{"malformed json", "/message", "application/json", `{bad`, http.StatusBadRequest},
+			{"wrong json type", "/message", "application/json", `{"prompt":123}`, http.StatusBadRequest},
+			{"multiple json objects", "/message", "application/json", `{"prompt":"a"}{"prompt":"b"}`, http.StatusBadRequest},
+			{"trailing tokens", "/message", "application/json", `{"prompt":"a"} trailing`, http.StatusBadRequest},
+			{"oversized trailing bytes", "/message", "application/json", `{"prompt":"a"}` + strings.Repeat(" ", MaxRequestBodyBytes), http.StatusRequestEntityTooLarge},
+			{"blank prompt", "/message", "application/json", `{"prompt":"   \t\n"}`, http.StatusBadRequest},
+			{"cancel missing turn", "/cancel", "application/json", `{}`, http.StatusBadRequest},
+			{"cancel blank turn", "/cancel", "application/json", `{"turn":"  "}`, http.StatusBadRequest},
+			{"cancel bad json", "/cancel", "application/json", `{bad`, http.StatusBadRequest},
+			{"cancel wrong content-type", "/cancel", "text/plain", `{"turn":"t1"}`, http.StatusUnsupportedMediaType},
+			{"cancel oversized body", "/cancel", "application/json", `{"turn":"` + strings.Repeat("a", MaxRequestBodyBytes+10) + `"}`, http.StatusRequestEntityTooLarge},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resp := doReq("POST", tc.path, tc.body, "Bearer "+tok, tc.ct, nil)
+				assertAPISecurityHeaders(t, resp.Header)
+				resp.Body.Close()
+				if resp.StatusCode != tc.status {
+					t.Fatalf("%s: got %d, want %d", tc.name, resp.StatusCode, tc.status)
+				}
+			})
+		}
+
+		// Exact MaxRequestBodyBytes (1 MiB) accepted.
+		prefix := `{"prompt":"`
+		suffix := `"}`
+		exactBody := prefix + strings.Repeat("x", MaxRequestBodyBytes-len(prefix)-len(suffix)) + suffix
+		if len(exactBody) != MaxRequestBodyBytes {
+			t.Fatalf("test setup error: len=%d", len(exactBody))
+		}
+		rExact := doReq("POST", "/message", exactBody, "Bearer "+tok, "application/json", nil)
+		rExact.Body.Close()
+		if rExact.StatusCode != http.StatusAccepted {
+			t.Fatalf("exact 1 MiB body: got %d, want 202", rExact.StatusCode)
+		}
+		time.Sleep(30 * time.Millisecond)
+	})
+
+	t.Run("busy 409, wrong turn cancel 409, and shutdown 503", func(t *testing.T) {
+		blockMu.Lock()
+		shouldBlock = true
+		blockMu.Unlock()
+
+		r1 := doReq("POST", "/message", `{"prompt":"hold"}`, "Bearer "+tok, "application/json", nil)
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusAccepted {
+			t.Fatalf("start blocking turn: got %d", r1.StatusCode)
+		}
+		<-started
+
+		// Busy 409 on /message.
+		rBusy := doReq("POST", "/message", `{"prompt":"second"}`, "Bearer "+tok, "application/json", nil)
+		rBusy.Body.Close()
+		if rBusy.StatusCode != http.StatusConflict {
+			t.Fatalf("busy POST /message: got %d, want 409", rBusy.StatusCode)
+		}
+
+		// Wrong turn 409 on /cancel.
+		rWrong := doReq("POST", "/cancel", `{"turn":"wrong-id"}`, "Bearer "+tok, "application/json", nil)
+		rWrong.Body.Close()
+		if rWrong.StatusCode != http.StatusConflict {
+			t.Fatalf("wrong turn POST /cancel: got %d, want 409", rWrong.StatusCode)
+		}
+
+		close(release)
+		srv.Broker().Shutdown(time.Second, 0)
+
+		// Post-shutdown: 503 on /message, /cancel, /events.
+		for _, tc := range []struct{ method, path, body string }{
+			{"POST", "/message", `{"prompt":"after"}`},
+			{"POST", "/cancel", `{"turn":"t1"}`},
+			{"GET", "/events", ""},
+		} {
+			resp := doReq(tc.method, tc.path, tc.body, "Bearer "+tok, "application/json", nil)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("shutdown %s %s: got %d, want 503", tc.method, tc.path, resp.StatusCode)
+			}
+		}
+	})
+}
+
+type stalledResponseWriter struct {
+	header   http.Header
+	code     int
+	deadline time.Time
+	writes   int
+}
+
+func (w *stalledResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+func (w *stalledResponseWriter) WriteHeader(code int) { w.code = code }
+func (w *stalledResponseWriter) Flush()               {}
+func (w *stalledResponseWriter) SetWriteDeadline(t time.Time) error {
+	w.deadline = t
+	return nil
+}
+func (w *stalledResponseWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == 1 {
+		return len(p), nil
+	}
+	// Simulate write hitting deadline.
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestServerEventsReplayHeadEmptySinceTimeoutOverflowAndRealDisplay(t *testing.T) {
+	t.Run("valid ?since=, ?since=<head> immediate : connected, empty ?since= overrides Last-Event-ID, SSE headers", func(t *testing.T) {
+		runner := funcRunner{fn: func(
+			ctx context.Context, s *nemo.Session, msg string,
+			onR, onC, onS func(string),
+			onTS func(string, string, string),
+			onTE func(string, string, string, bool, string),
+		) error {
+			onC("hello")
+			return nil
+		}}
+		srv, _ := NewServer(runner, ServerOptions{})
+		defer srv.Broker().Shutdown(time.Second, 0)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		// Run one turn so seq advances.
+		pResp, _ := http.Post(ts.URL+"/message", "application/json", strings.NewReader(`{"prompt":"go"}`))
+		pResp.Body.Close()
+		time.Sleep(50 * time.Millisecond)
+
+		// Valid ?since=<epoch>:0 replays missed events without snapshot and sets SSE headers.
+		r1, err := http.Get(ts.URL + "/events?since=" + srv.Broker().Epoch() + ":0")
+		if err != nil || r1.StatusCode != 200 {
+			t.Fatalf("GET /events?since=0 failed: %v %v", r1, err)
+		}
+		if r1.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" ||
+			r1.Header.Get("Cache-Control") != "no-store, no-transform" ||
+			r1.Header.Get("X-Accel-Buffering") != "no" ||
+			r1.Header.Get("X-Content-Type-Options") != "nosniff" ||
+			r1.Header.Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("unexpected SSE headers: %+v", r1.Header)
+		}
+		frames1 := readSSEFrames(t, r1.Body, func(f sseFrame) bool { return f.Event == "turnEnd" })
+		r1.Body.Close()
+		if len(frames1) == 0 || frames1[0].Event == "snapshot" {
+			t.Fatalf("expected replay via ?since=, got %+v", frames1)
+		}
+		headCursor := frames1[len(frames1)-1].ID
+
+		// ?since=<head> immediately flushes ": connected\n\n".
+		rHead, err := http.Get(ts.URL + "/events?since=" + headCursor)
+		if err != nil || rHead.StatusCode != 200 {
+			t.Fatalf("GET /events?since=head failed: %v %v", rHead, err)
+		}
+		br := bufio.NewReader(rHead.Body)
+		line, err := br.ReadString('\n')
+		rHead.Body.Close()
+		if err != nil || line != ": connected\n" {
+			t.Fatalf("expected immediate ': connected\\n' at head cursor, got %q err=%v", line, err)
+		}
+
+		// Empty ?since= overrides valid Last-Event-ID -> sends snapshot.
+		reqEmpty, _ := http.NewRequest("GET", ts.URL+"/events?since=", nil)
+		reqEmpty.Header.Set("Last-Event-ID", srv.Broker().Epoch()+":0")
+		rEmpty, err := http.DefaultClient.Do(reqEmpty)
+		if err != nil || rEmpty.StatusCode != 200 {
+			t.Fatalf("GET /events?since= failed: %v %v", rEmpty, err)
+		}
+		framesEmpty := readSSEFrames(t, rEmpty.Body, func(f sseFrame) bool { return true })
+		rEmpty.Body.Close()
+		if len(framesEmpty) == 0 || framesEmpty[0].Event != "snapshot" {
+			t.Fatalf("empty ?since= should override Last-Event-ID with snapshot, got %+v", framesEmpty)
+		}
+	})
+
+	t.Run("stalled client hits WriteTimeout and unsubscribes cleanly", func(t *testing.T) {
+		srv, _ := NewServer(funcRunner{fn: func(
+			context.Context, *nemo.Session, string,
+			func(string), func(string), func(string),
+			func(string, string, string),
+			func(string, string, string, bool, string),
+		) error {
+			return nil
+		}}, ServerOptions{
+			Broker:            BrokerOptions{MaxStreams: 1},
+			HeartbeatInterval: 20 * time.Millisecond,
+			WriteTimeout:      25 * time.Millisecond,
+		})
+		defer srv.Broker().Shutdown(time.Second, 0)
+
+		rw := &stalledResponseWriter{}
+		req := httptest.NewRequest("GET", "/events", nil)
+		done := make(chan struct{})
+		go func() {
+			srv.Handler().ServeHTTP(rw, req)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled client did not exit on WriteTimeout")
+		}
+		if rw.deadline.IsZero() {
+			t.Fatal("SetWriteDeadline was not called")
+		}
+		// Stream slot must now be free.
+		c, _, _, err := srv.Broker().Subscribe(context.Background(), "")
+		if err != nil {
+			t.Fatalf("stream slot not freed after WriteTimeout exit: %v", err)
+		}
+		srv.Broker().Unsubscribe(c)
+	})
+
+	t.Run("client overflow frees MaxStreams slot", func(t *testing.T) {
+		runner := funcRunner{fn: func(
+			ctx context.Context, s *nemo.Session, msg string,
+			onR, onC, onS func(string),
+			onTS func(string, string, string),
+			onTE func(string, string, string, bool, string),
+		) error {
+			for i := 0; i < 8; i++ {
+				onC("delta ")
+			}
+			return nil
+		}}
+		srv, _ := NewServer(runner, ServerOptions{
+			Broker: BrokerOptions{MaxStreams: 1, MaxClientEvents: 2},
+		})
+		defer srv.Broker().Shutdown(time.Second, 0)
+
+		slow, _, _, err := srv.Broker().Subscribe(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Slot is full.
+		if _, _, _, err := srv.Broker().Subscribe(context.Background(), ""); err != ErrStreamLimit {
+			t.Fatalf("expected ErrStreamLimit while slot occupied, got %v", err)
+		}
+
+		// Burst events so slow client overflows and is removed from broker.clients.
+		_, err = srv.Broker().StartTurn(context.Background(), "burst")
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-slow.closeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("slow client did not overflow")
+		}
+
+		// New client can now subscribe because overflow freed MaxStreams.
+		c2, _, _, err := srv.Broker().Subscribe(context.Background(), "")
+		if err != nil {
+			t.Fatalf("expected MaxStreams slot freed after overflow, got %v", err)
+		}
+		srv.Broker().Unsubscribe(c2)
+	})
+
+	t.Run("real nemo.Agent write tool emits display event over /events", func(t *testing.T) {
+		targetPath := filepath.Join(t.TempDir(), "hello.txt")
+		argsJSON, _ := json.Marshal(map[string]string{
+			"path":    targetPath,
+			"content": "display line 1\ndisplay line 2\n",
+		})
+		upstream := &scriptedUpstream{}
+		upstream.handlers = []func(http.ResponseWriter, *http.Request){
+			func(w http.ResponseWriter, r *http.Request) {
+				writeOpenAIToolSSE(w, "tc_write", "write", string(argsJSON))
+			},
+			func(w http.ResponseWriter, r *http.Request) {
+				writeOpenAIContentSSE(w, "file written", 10, 5)
+			},
+		}
+		upSrv := httptest.NewServer(upstream)
+		defer upSrv.Close()
+
+		ag := &nemo.Agent{
+			Endpoint: upSrv.URL,
+			Model:    "test-model",
+			Tools:    []nemo.Tool{nemo.NewWriteTool()},
+		}
+		srv, err := NewServer(ag, ServerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Broker().Shutdown(time.Second, 0)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		sseResp, err := http.Get(ts.URL + "/events")
+		if err != nil || sseResp.StatusCode != 200 {
+			t.Fatalf("GET /events failed: %v %v", sseResp, err)
+		}
+		defer sseResp.Body.Close()
+
+		pResp, err := http.Post(ts.URL+"/message", "application/json", strings.NewReader(`{"prompt":"write file"}`))
+		if err != nil || pResp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST /message failed: %v %v", pResp, err)
+		}
+		pResp.Body.Close()
+
+		frames := readSSEFrames(t, sseResp.Body, func(f sseFrame) bool { return f.Event == "turnEnd" })
+		sawDisplay := false
+		for _, f := range frames {
+			if f.Event == "display" {
+				var te TextEvent
+				if err := json.Unmarshal([]byte(f.Data), &te); err != nil {
+					t.Fatalf("unmarshal display: %v", err)
+				}
+				if strings.Contains(te.Text, "display line 1") {
+					sawDisplay = true
+				}
+			}
+		}
+		if !sawDisplay {
+			t.Fatalf("expected real display event over /events, got frames: %+v", frames)
+		}
+	})
+}

@@ -70,9 +70,9 @@
       sessionStorage.removeItem(TOKEN_KEY);
     } catch (_) {}
     stopStream();
-    clearView();
     authMsg.textContent = msg || 'Authentication required.';
     authBox.classList.remove('hidden');
+    clearView();
     setStatus('auth required');
     tokenInput.focus();
   }
@@ -312,7 +312,7 @@
         id: data.item,
         kind: eventType,
         text: data.text || '',
-        truncated: false,
+        truncated: Boolean(data.truncated),
       });
       render();
       return;
@@ -327,7 +327,7 @@
         args: data.args || '',
         status: 'running',
         detail: '',
-        truncated: false,
+        truncated: Boolean(data.truncated),
       });
       render();
       return;
@@ -338,6 +338,7 @@
       if (item) {
         item.status = data.status || 'error';
         item.detail = data.detail || '';
+        item.truncated = Boolean(item.truncated || data.truncated);
       }
       render();
       return;
@@ -413,34 +414,56 @@
         evData = [];
       };
 
+      const processLine = (line) => {
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+
+        if (line === '') {
+          dispatch();
+          return;
+        }
+        if (line.startsWith(':')) {
+          return;
+        }
+        const colon = line.indexOf(':');
+        const field = colon === -1 ? line : line.slice(0, colon);
+        let val = colon === -1 ? '' : line.slice(colon + 1);
+        if (val.startsWith(' ')) val = val.slice(1);
+
+        if (field === 'event') evType = val;
+        else if (field === 'id') evId = val;
+        else if (field === 'data') evData.push(val);
+      };
+
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          buf += decoder.decode();
+          break;
+        }
         resetSilence();
         buf += decoder.decode(value, { stream: true });
 
         let nl;
         while ((nl = buf.indexOf('\n')) !== -1) {
-          let line = buf.slice(0, nl);
+          const line = buf.slice(0, nl);
           buf = buf.slice(nl + 1);
-          if (line.endsWith('\r')) line = line.slice(0, -1);
-
-          if (line === '') {
-            dispatch();
-            continue;
-          }
-          if (line.startsWith(':')) {
-            continue;
-          }
-          const colon = line.indexOf(':');
-          const field = colon === -1 ? line : line.slice(0, colon);
-          let val = colon === -1 ? '' : line.slice(colon + 1);
-          if (val.startsWith(' ')) val = val.slice(1);
-
-          if (field === 'event') evType = val;
-          else if (field === 'id') evId = val;
-          else if (field === 'data') evData.push(val);
+          processLine(line);
         }
+      }
+      if (buf.length > 0) {
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          processLine(line);
+        }
+        if (buf.length > 0) {
+          processLine(buf);
+          buf = '';
+        }
+      }
+      if (evData.length > 0) {
+        dispatch();
       }
       clearTimeout(silenceTimer);
       scheduleReconnect();

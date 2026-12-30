@@ -161,26 +161,29 @@ type DeltaEvent struct {
 }
 
 type TextEvent struct {
-	Turn string `json:"turn"`
-	Item string `json:"item"`
-	Text string `json:"text"`
+	Turn      string `json:"turn"`
+	Item      string `json:"item"`
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type ToolStartEvent struct {
-	Turn   string `json:"turn"`
-	Item   string `json:"item"`
-	CallID string `json:"call_id"`
-	Name   string `json:"name"`
-	Args   string `json:"args"`
+	Turn      string `json:"turn"`
+	Item      string `json:"item"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Args      string `json:"args"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type ToolEndEvent struct {
-	Turn   string `json:"turn"`
-	Item   string `json:"item"`
-	CallID string `json:"call_id"`
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Detail string `json:"detail"`
+	Turn      string `json:"turn"`
+	Item      string `json:"item"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	Detail    string `json:"detail"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type TurnEndEvent struct {
@@ -212,6 +215,9 @@ func truncateUTF8Included(s string, limit int, marker string) (string, bool) {
 		return "", true
 	}
 	if len(marker) >= limit {
+		if len(marker) == limit {
+			return marker, true
+		}
 		cut := limit
 		for cut > 0 && !utf8.RuneStart(marker[cut]) {
 			cut--
