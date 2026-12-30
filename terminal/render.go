@@ -98,8 +98,8 @@ func WrapStyled(s string, width int) []string {
 		if rest[0] == 0x1b {
 			seq := escSeq(rest)
 			line = append(line, seq...)
-			if len(seq) > 0 && seq[len(seq)-1] == 'm' {
-				if string(seq) == "\x1b[0m" {
+			if len(seq) >= 2 && seq[1] == '[' && seq[len(seq)-1] == 'm' {
+				if string(seq) == "\x1b[0m" || string(seq) == "\x1b[m" {
 					sgr = sgr[:0]
 				} else {
 					sgr = append(sgr, seq...)
@@ -109,7 +109,7 @@ func WrapStyled(s string, width int) []string {
 			continue
 		}
 		cluster, w, r := Next(rest)
-		if w > 0 && cells+w > width {
+		if w > 0 && cells > 0 && cells+w > width {
 			out = append(out, string(line))
 			line = append(line[:0], sgr...)
 			cells = 0
@@ -137,7 +137,7 @@ func escSeq(s string) string {
 			i++
 		}
 		return s[:i]
-	case 'P', 'X', '^', '_': // string sequences: ST- or BEL-terminated
+	case ']', 'P', 'X', '^', '_': // string sequences: ST- or BEL-terminated
 		for i := 2; i < len(s); i++ {
 			if s[i] == 0x07 {
 				return s[:i+1]

@@ -174,10 +174,140 @@ func TestAnnotateHistoryMissingFile(t *testing.T) {
 }
 
 func TestHumanBytesRounding(t *testing.T) {
-	if got := humanBytes(999950); got != "1.0 MB" {
-		t.Fatalf("humanBytes(999950) = %q, want 1.0 MB", got)
+	tests := []struct {
+		n    int
+		want string
+	}{
+		{0, "0 B"},
+		{999, "999 B"},
+		{1000, "1.0 KB"},
+		{1500, "1.5 KB"},
+		{999949, "999.9 KB"},
+		{999950, "1.0 MB"},
+		{2500000, "2.5 MB"},
 	}
-	if got := humanBytes(999949); got != "999.9 KB" {
-		t.Fatalf("humanBytes(999949) = %q, want 999.9 KB", got)
+	for _, tt := range tests {
+		if got := humanBytes(tt.n); got != tt.want {
+			t.Errorf("humanBytes(%d) = %q, want %q", tt.n, got, tt.want)
+		}
+	}
+}
+
+func TestPasteTierCJKAndExactChipBounds(t *testing.T) {
+	// CJK runes are 3 bytes each: pasteMaxChars runes is > 6KB but <= pasteMaxChars runes -> inline.
+	cjkInline := strings.Repeat("世", pasteMaxChars)
+	if tier := pasteTierOf(cjkInline); tier != tierInline {
+		t.Fatalf("CJK at rune limit: tier = %v, want inline", tier)
+	}
+	cjkChip := strings.Repeat("世", pasteMaxChars+1)
+	if tier := pasteTierOf(cjkChip); tier != tierChip {
+		t.Fatalf("CJK over rune limit: tier = %v, want chip", tier)
+	}
+
+	// Exact upper bounds of tierChip stay tierChip.
+	if tier := pasteTierOf(strings.Repeat("x", pasteChipBytes)); tier != tierChip {
+		t.Fatalf("at chip byte limit: tier = %v, want chip", tier)
+	}
+	if tier := pasteTierOf(strings.Repeat("x\n", pasteChipLines-1) + "x"); tier != tierChip {
+		t.Fatalf("at chip line limit: tier = %v, want chip", tier)
+	}
+}
+
+func TestPasteStoreErrorsAndReuse(t *testing.T) {
+	// Unknown ID errors.
+	p := &pasteStore{}
+	if _, err := p.expand(999); err == nil {
+		t.Fatal("expand unknown ID should fail")
+	}
+	if _, err := p.prepare(999); err == nil {
+		t.Fatal("prepare unknown ID should fail")
+	}
+
+	// close() on empty store is a no-op.
+	p.close()
+
+	// MkdirTemp failure via non-existent TMPDIR.
+	t.Run("MkdirTemp failure", func(t *testing.T) {
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "does-not-exist"))
+		ps := &pasteStore{}
+		big := strings.Repeat("x\n", pasteChipLines+1)
+		res, err := ps.handle(big)
+		if err != nil || res.Placeholder == nil {
+			t.Fatal(err)
+		}
+		if _, err := ps.prepare(res.Placeholder.ID); err == nil {
+			t.Fatal("expected MkdirTemp error with invalid TMPDIR")
+		}
+	})
+
+	// WriteFile failure when p.dir points to a regular file instead of a directory.
+	t.Run("WriteFile failure", func(t *testing.T) {
+		f := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ps := &pasteStore{dir: f}
+		big := strings.Repeat("x\n", pasteChipLines+1)
+		res, _ := ps.handle(big)
+		if _, err := ps.prepare(res.Placeholder.ID); err == nil {
+			t.Fatal("expected WriteFile error when dir is a file")
+		}
+	})
+
+	// Multi-file reuse + double prepare + double close.
+	t.Run("multi-file reuse and double prepare/close", func(t *testing.T) {
+		ps := &pasteStore{}
+		defer ps.close()
+		big1 := strings.Repeat("1\n", pasteChipLines+1)
+		big2 := strings.Repeat("2\n", pasteChipLines+1)
+		r1, _ := ps.handle(big1)
+		r2, _ := ps.handle(big2)
+		m1a, err := ps.prepare(r1.Placeholder.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := ps.dir
+		// Double prepare on same ID succeeds and returns same marker.
+		m1b, err := ps.prepare(r1.Placeholder.ID)
+		if err != nil || m1b != m1a {
+			t.Fatalf("second prepare = %q, %v (want %q)", m1b, err, m1a)
+		}
+		// Second file paste reuses same dir.
+		m2, err := ps.prepare(r2.Placeholder.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ps.dir != dir || !strings.Contains(m2, filepath.Join(dir, "paste-2.txt")) {
+			t.Fatalf("second file did not reuse dir %q: %q", dir, m2)
+		}
+		ps.close()
+		ps.close() // idempotent
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("dir still exists after close: %v", err)
+		}
+	})
+}
+
+func TestAnnotateHistoryMultipleMarkers(t *testing.T) {
+	p := &pasteStore{}
+	defer p.close()
+	big := strings.Repeat("line\n", pasteChipLines+1)
+	r1, _ := p.handle(big)
+	r2, _ := p.handle(big)
+	m1 := serializePaste(t, p, r1.Placeholder.ID)
+	m2 := serializePaste(t, p, r2.Placeholder.ID)
+
+	// Delete only the first file.
+	p1 := filepath.Join(p.dir, "paste-1.txt")
+	if err := os.Remove(p1); err != nil {
+		t.Fatal(err)
+	}
+	combined := "before " + m1 + " mid " + m2 + " after"
+	ann := annotateHistory(combined)
+	if !strings.Contains(ann, p1) || !strings.Contains(ann, "file no longer exists") {
+		t.Fatalf("missing file marker not annotated: %q", ann)
+	}
+	if !strings.Contains(ann, m2) {
+		t.Fatalf("existing file marker should stay intact: %q", ann)
 	}
 }

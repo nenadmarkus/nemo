@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -53,6 +54,12 @@ type ui struct {
 	cancel    context.CancelFunc
 	idleCtrl  int
 	exiting   bool
+
+	// Optional test seams (default to real stdin / terminal / signal / tickRate).
+	in        io.Reader
+	sizeFn    func() (int, int)
+	sigCh     chan os.Signal
+	tickEvery time.Duration
 }
 
 // Run drives the TUI for one agent and session; the terminal is restored
@@ -100,7 +107,11 @@ func (u *ui) initPastes(p *pasteStore) {
 }
 
 func (u *ui) loop() error {
-	go terminal.ReadKeys(os.Stdin, u.keys, u.quit)
+	in := u.in
+	if in == nil {
+		in = os.Stdin
+	}
+	go terminal.ReadKeys(in, u.keys, u.quit)
 
 	u.p.Finalize([]string{
 		u.th.s(u.th.accent+u.th.bold, "nemo") + u.th.s(u.th.dim,
@@ -110,12 +121,24 @@ func (u *ui) loop() error {
 	})
 	u.repaint()
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM)
-	defer signal.Stop(sig)
+	sig := u.sigCh
+	if sig == nil {
+		sig = make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		defer signal.Stop(sig)
+	}
 
-	tick := time.NewTicker(tickRate)
+	rate := u.tickEvery
+	if rate <= 0 {
+		rate = tickRate
+	}
+	tick := time.NewTicker(rate)
 	defer tick.Stop()
+
+	sizeFn := u.sizeFn
+	if sizeFn == nil {
+		sizeFn = u.t.Size
+	}
 
 	for !u.exiting {
 		select {
@@ -126,7 +149,7 @@ func (u *ui) loop() error {
 		case <-tick.C:
 			// Resize is handled by polling: SIGWINCH is Unix-only and a
 			// 100ms ioctl is negligible.
-			if w, _ := u.t.Size(); w != u.width {
+			if w, _ := sizeFn(); w != u.width {
 				u.width = w
 				u.dirty = true
 			}

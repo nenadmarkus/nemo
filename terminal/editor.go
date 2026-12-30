@@ -768,18 +768,15 @@ func commonPrefix(cands []string) string {
 	}
 	p := cands[0]
 	for _, c := range cands[1:] {
-		for !stringsHasPrefix(c, p) {
-			p = p[:len(p)-1]
+		for !strings.HasPrefix(c, p) {
+			_, sz := utf8.DecodeLastRuneInString(p)
+			p = p[:len(p)-sz]
 			if p == "" {
 				return ""
 			}
 		}
 	}
 	return p
-}
-
-func stringsHasPrefix(s, p string) bool {
-	return len(s) >= len(p) && s[:len(p)] == p
 }
 
 // pos returns the cursor's logical row and rune offset within that row.

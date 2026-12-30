@@ -39,12 +39,7 @@ func (fileCompleter) Complete(token string, first bool) []string {
 	}
 
 	dir, prefix := ".", token
-	if i := strings.LastIndex(token, "/"); i >= 0 {
-		dir, prefix = token[:i], token[i+1:]
-		if dir == "" {
-			dir = "/"
-		}
-	} else if strings.HasPrefix(token, "~") {
+	if strings.HasPrefix(token, "~") {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil
@@ -54,6 +49,11 @@ func (fileCompleter) Complete(token string, first bool) []string {
 			dir, prefix = filepath.Join(home, rest[:i]), rest[i+1:]
 		} else {
 			dir, prefix = home, rest
+		}
+	} else if i := strings.LastIndex(token, "/"); i >= 0 {
+		dir, prefix = token[:i], token[i+1:]
+		if dir == "" {
+			dir = "/"
 		}
 	}
 

@@ -24,13 +24,19 @@ func renderMarkdown(src string, width int, th theme) []string {
 			para = nil
 		}
 	}
-	wrapItem := func(body string, marker string) {
-		segs := terminal.WrapStyled(body, width-2)
+	wrapItem := func(body string, marker string, markerW int) {
+		indent := 2 + markerW
+		wrapW := width - indent
+		if wrapW < 1 {
+			wrapW = 1
+		}
+		cont := strings.Repeat(" ", indent)
+		segs := terminal.WrapStyled(body, wrapW)
 		for i, sg := range segs {
 			if i == 0 {
 				out = append(out, "  "+marker+sg)
 			} else {
-				out = append(out, "    "+sg)
+				out = append(out, cont+sg)
 			}
 		}
 	}
@@ -49,7 +55,8 @@ func renderMarkdown(src string, width int, th theme) []string {
 		}
 		if marker, rest, ok := numbered(line); ok {
 			flushPara()
-			wrapItem(inlineMD(rest, th), marker+" ")
+			m := marker + " "
+			wrapItem(inlineMD(rest, th), m, terminal.String(m))
 			continue
 		}
 		switch {
@@ -72,7 +79,7 @@ func renderMarkdown(src string, width int, th theme) []string {
 			out = append(out, terminal.WrapStyled(body, width)...)
 		case isBullet(line):
 			flushPara()
-			wrapItem(inlineMD(strings.TrimSpace(line[1:]), th), th.s(th.accent, "•")+" ")
+			wrapItem(inlineMD(strings.TrimSpace(line[1:]), th), th.s(th.accent, "•")+" ", terminal.String("• "))
 		default:
 			para = append(para, line)
 		}

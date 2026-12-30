@@ -675,3 +675,360 @@ func TestEditorPlaceholderLabelSanitized(t *testing.T) {
 		t.Fatalf("cursor after left = %d, want 0", e2.cur)
 	}
 }
+
+func TestEditorMultilineUpDownAndSnapOut(t *testing.T) {
+	// 3+ lines with column clamping on shorter middle line.
+	e := NewEditor(nil)
+	e.Insert("abcdef\nxy\n012345")
+	// Cursor at end of line 2 (col 6).
+	e.Key(Key{Name: KeyUp}) // line 1 ("xy") has len 2 -> clamps to col 2 (pos 9)
+	if r, c := e.pos(); r != 1 || c != 2 {
+		t.Fatalf("up to short line: pos=(%d,%d), want (1,2)", r, c)
+	}
+	e.Key(Key{Name: KeyUp}) // line 0 ("abcdef") -> col 2
+	if r, c := e.pos(); r != 0 || c != 2 {
+		t.Fatalf("up to line 0: pos=(%d,%d), want (0,2)", r, c)
+	}
+	e.Key(Key{Name: KeyDown}) // line 1 -> col 2
+	if r, c := e.pos(); r != 1 || c != 2 {
+		t.Fatalf("down to line 1: pos=(%d,%d), want (1,2)", r, c)
+	}
+	// Move to end of line 0 ("abcdef", col 6), then down to shorter line 1 -> clamps to col 2.
+	e.Key(Key{Name: KeyUp})
+	e.Key(Key{Name: KeyEnd})
+	e.Key(Key{Name: KeyDown})
+	if r, c := e.pos(); r != 1 || c != 2 {
+		t.Fatalf("down clamp: pos=(%d,%d), want (1,2)", r, c)
+	}
+	e.Key(Key{Name: KeyDown}) // line 2 ("012345") -> col 2
+	if r, c := e.pos(); r != 2 || c != 2 {
+		t.Fatalf("down to line 2: pos=(%d,%d), want (2,2)", r, c)
+	}
+
+	// snapOut: left closer, exact midpoint (snaps left), right closer, outside atom.
+	e2 := NewEditor(nil)
+	e2.Insert("aa")
+	pasteChip(e2, "[1234]") // atom [2:8], midpoint = 5 (5-2=3 <= 8-5=3 -> snaps to 2)
+	e2.Insert("zz")
+	if got := e2.snapOut(0); got != 0 {
+		t.Errorf("snapOut outside = %d, want 0", got)
+	}
+	if got := e2.snapOut(3); got != 2 {
+		t.Errorf("snapOut left = %d, want 2", got)
+	}
+	if got := e2.snapOut(5); got != 2 {
+		t.Errorf("snapOut exact midpoint = %d, want 2", got)
+	}
+	if got := e2.snapOut(6); got != 8 {
+		t.Errorf("snapOut right = %d, want 8", got)
+	}
+}
+
+func TestEditorSortAtomsInsertShiftAndDeleteRange(t *testing.T) {
+	e := NewEditor(nil)
+	var removed []int
+	e.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+
+	// Insert second placeholder first, then move to start and insert earlier placeholder (exercises sortAtoms + insertRunesAt shift).
+	e.SetPasteHandler(func(s string) (PasteResult, error) {
+		if s == "1" {
+			return PasteResult{Placeholder: &Placeholder{ID: 1, Label: "[one]"}}, nil
+		}
+		return PasteResult{Placeholder: &Placeholder{ID: 2, Label: "[two]"}}, nil
+	})
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: '2'})
+	e.Key(Key{Name: KeyPasteEnd})
+
+	e.Key(Key{Name: KeyHome})
+	e.Key(Key{Name: KeyPasteStart})
+	e.Key(Key{Name: KeyRune, R: '1'})
+	e.Key(Key{Name: KeyPasteEnd})
+	e.Insert("-") // shifts [two]
+	e.insertRunesAt(0, nil) // no-op branch
+
+	if got := e.Text(); got != "[one]-[two]" {
+		t.Fatalf("text = %q, want [one]-[two]", got)
+	}
+	ser := e.Serialize(func(id int) string {
+		if id == 1 {
+			return "A"
+		}
+		return "B"
+	})
+	if ser != "A-B" {
+		t.Fatalf("Serialize after sortAtoms = %q, want A-B", ser)
+	}
+
+	// deleteRange clamping and no-op.
+	e.deleteRange(5, 5, true)
+	e.deleteRange(10, 2, true)
+	if e.Text() != "[one]-[two]" {
+		t.Fatalf("no-op deleteRange mutated buffer: %q", e.Text())
+	}
+
+	// Partial intersect on [one] expands to remove whole [one] and shifts [two].
+	e.deleteRange(2, 6, true) // intersects [one] (0..5) and '-' (5)
+	if e.Text() != "[two]" || len(removed) != 1 || removed[0] != 1 {
+		t.Fatalf("partial intersect: text=%q removed=%v", e.Text(), removed)
+	}
+	if len(e.atoms) != 1 || e.atoms[0].start != 0 || e.atoms[0].end != 5 {
+		t.Fatalf("trailing atom not shifted: %+v", e.atoms)
+	}
+
+	// Clamped negative start / over-len end deletes everything.
+	e.deleteRange(-5, 999, true)
+	if e.Text() != "" || len(removed) != 2 || removed[1] != 2 {
+		t.Fatalf("clamped deleteRange: text=%q removed=%v", e.Text(), removed)
+	}
+}
+
+func TestEditorRenderSpansWindowingNarrowAndCJK(t *testing.T) {
+	// Empty buffer.
+	e := NewEditor(nil)
+	lines, row, col := e.RenderSpans(20)
+	if len(lines) != 1 || row != 0 || col != 2 {
+		t.Fatalf("empty RenderSpans: len=%d cur=(%d,%d)", len(lines), row, col)
+	}
+
+	// Narrow width (< 8 clamped).
+	e.Insert("abcdefghij")
+	lines, _, _ = e.RenderSpans(4)
+	if len(lines) < 2 {
+		t.Fatalf("narrow width did not wrap: %+v", lines)
+	}
+
+	// CJK wrap and cursor position.
+	eCJK := NewEditor(nil)
+	eCJK.Insert("世界世界世界")
+	lines, row, col = eCJK.RenderSpans(10) // wrapW = 7 -> 3 CJK runes (6 cells) per line
+	if len(lines) != 2 || row != 1 || col != 8 {
+		t.Fatalf("CJK wrap: len=%d cur=(%d,%d), want len=2 cur=(1,8)", len(lines), row, col)
+	}
+
+	// >12-line windowing: bottom, middle, and top cursor positions.
+	eWin := NewEditor(nil)
+	var rows []string
+	for i := 0; i < 20; i++ {
+		rows = append(rows, "line")
+	}
+	eWin.Insert(strings.Join(rows, "\n"))
+
+	// Cursor at bottom (row 19): shows overflow indicator + 12 lines = 13 lines.
+	bottomLines, bRow, _ := eWin.Render(40)
+	if len(bottomLines) != editorWindow+1 || !strings.HasPrefix(bottomLines[0], "… +8 lines above") || bRow != editorWindow {
+		t.Fatalf("bottom window: len=%d first=%q row=%d", len(bottomLines), bottomLines[0], bRow)
+	}
+
+	// Move cursor to middle (row 12).
+	for i := 0; i < 7; i++ {
+		eWin.Key(Key{Name: KeyUp})
+	}
+	midLines, mRow, _ := eWin.Render(40)
+	if len(midLines) != editorWindow+1 || !strings.HasPrefix(midLines[0], "… +2 lines above") || mRow != editorWindow-1 {
+		t.Fatalf("middle window: len=%d first=%q row=%d", len(midLines), midLines[0], mRow)
+	}
+
+	// Move cursor to top (row 0): start==0, no overflow indicator, 12 lines.
+	for i := 0; i < 15; i++ {
+		eWin.Key(Key{Name: KeyUp})
+	}
+	topLines, tRow, _ := eWin.Render(40)
+	if len(topLines) != editorWindow || strings.HasPrefix(topLines[0], "…") || tRow != 0 {
+		t.Fatalf("top window: len=%d first=%q row=%d", len(topLines), topLines[0], tRow)
+	}
+}
+
+func TestEditorAllKeyBindingsAndWordMotionEdges(t *testing.T) {
+	e := NewEditor(nil)
+	// Boundaries on empty editor must be safe no-ops.
+	for _, k := range []Key{
+		{Name: KeyLeft}, {Name: KeyRight}, {Name: KeyBackspace}, {Name: KeyDelete},
+		{Name: KeyUp}, {Name: KeyDown}, {Name: KeyPasteEnd},
+		{Name: KeyRune, R: 'd', Ctrl: true},
+	} {
+		if e.Key(k) {
+			t.Fatalf("key %+v unexpectedly submitted empty buffer", k)
+		}
+	}
+
+	// Home/End/Ctrl+E/Ctrl+H/Ctrl+W/Ctrl+D/Delete.
+	e.Insert("one two three")
+	e.Key(Key{Name: KeyHome})
+	if e.cur != 0 {
+		t.Fatalf("Home cur = %d", e.cur)
+	}
+	e.Key(Key{Name: KeyDelete}) // deletes 'o'
+	if e.Text() != "ne two three" {
+		t.Fatalf("Delete = %q", e.Text())
+	}
+	e.Key(Key{Name: KeyRune, R: 'd', Ctrl: true}) // deletes 'n'
+	if e.Text() != "e two three" {
+		t.Fatalf("Ctrl+D = %q", e.Text())
+	}
+	e.Key(Key{Name: KeyRune, R: 'e', Ctrl: true}) // end
+	if e.cur != len(e.buf) {
+		t.Fatalf("Ctrl+E cur = %d", e.cur)
+	}
+	e.Key(Key{Name: KeyRune, R: 'h', Ctrl: true}) // backspace 'e'
+	if e.Text() != "e two thre" {
+		t.Fatalf("Ctrl+H = %q", e.Text())
+	}
+	e.Key(Key{Name: KeyRune, R: 'w', Ctrl: true}) // kill word "thre"
+	if e.Text() != "e two " {
+		t.Fatalf("Ctrl+W = %q", e.Text())
+	}
+
+	// Ctrl+D at left edge of a placeholder removes the whole placeholder.
+	var removed []int
+	e.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+	pasteChip(e, "[chip]")
+	e.Key(Key{Name: KeyLeft})
+	e.Key(Key{Name: KeyRune, R: 'd', Ctrl: true})
+	if e.Text() != "e two " || len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("Ctrl+D on chip: text=%q removed=%v", e.Text(), removed)
+	}
+
+	// Whitespace-only buffer: Empty() is true, Enter still returns true (len(buf) > 0).
+	e.Reset()
+	e.Insert("  \t\n ")
+	if !e.Empty() {
+		t.Fatal("whitespace buffer should report Empty()==true")
+	}
+	if !e.Key(Key{Name: KeyEnter}) {
+		t.Fatal("non-zero-len whitespace buffer should return true on Enter")
+	}
+
+	// wordBack / wordFwd across spaces, boundaries, and placeholders with internal spaces.
+	e2 := NewEditor(nil)
+	e2.Insert("  hi  ")
+	pasteChip(e2, "[paste #1: 20 lines]")
+	e2.Insert("  end  ")
+	e2.Key(Key{Name: KeyLeft, Ctrl: true}) // skips "  " and "end"
+	e2.Key(Key{Name: KeyLeft, Ctrl: true}) // crosses placeholder -> must land at chip start (6), not inside label!
+	if e2.cur != 6 {
+		t.Fatalf("wordBack over chip landed at %d, want 6", e2.cur)
+	}
+	e2.Key(Key{Name: KeyRight, Ctrl: true}) // crosses placeholder forward -> must land at chip end!
+	chipEnd := 6 + len([]rune("[paste #1: 20 lines]"))
+	if e2.cur != chipEnd {
+		t.Fatalf("wordFwd over chip landed at %d, want %d", e2.cur, chipEnd)
+	}
+	// Boundaries.
+	e2.Key(Key{Name: KeyHome})
+	e2.wordBack()
+	if e2.cur != 0 {
+		t.Fatalf("wordBack at 0 = %d", e2.cur)
+	}
+	e2.Key(Key{Name: KeyEnd})
+	e2.wordFwd()
+	if e2.cur != len(e2.buf) {
+		t.Fatalf("wordFwd at end = %d", e2.cur)
+	}
+}
+
+func TestEditorCompletionUTF8AndEdges(t *testing.T) {
+	// nil completer & 0 candidates are no-ops.
+	eNil := NewEditor(nil)
+	eNil.Insert("foo")
+	eNil.Key(Key{Name: KeyTab})
+	if eNil.Text() != "foo" {
+		t.Fatalf("nil completer changed text: %q", eNil.Text())
+	}
+
+	eZero := NewEditor(fakeCompleter{nil})
+	eZero.Insert("foo")
+	eZero.Key(Key{Name: KeyTab})
+	if eZero.Text() != "foo" || len(eZero.Pending()) != 0 {
+		t.Fatalf("0 candidates changed state: %q %v", eZero.Text(), eZero.Pending())
+	}
+
+	// Empty LCP (disjoint multi-byte UTF-8 candidates sharing first byte 0xd0: "б" vs "в").
+	if got := commonPrefix(nil); got != "" {
+		t.Errorf("commonPrefix(nil) = %q, want empty", got)
+	}
+	if got := commonPrefix([]string{"б", "в"}); got != "" {
+		t.Errorf("commonPrefix([б, в]) = %q, want empty (must not split UTF-8)", got)
+	}
+	if got := commonPrefix([]string{"аб", "ав"}); got != "а" {
+		t.Errorf("commonPrefix([аб, ав]) = %q, want \"а\"", got)
+	}
+
+	eUTF := NewEditor(fakeCompleter{[]string{"б", "в"}})
+	eUTF.Insert("ф")
+	eUTF.Key(Key{Name: KeyTab})
+	if eUTF.Text() != "ф" {
+		t.Fatalf("UTF-8 disjoint LCP corrupted text: %q", eUTF.Text())
+	}
+	if pend := eUTF.Pending(); len(pend) != 2 || pend[0] != "фб" || pend[1] != "фв" {
+		t.Fatalf("UTF-8 pending = %v", pend)
+	}
+
+	// Completion in middle of line preserves text after cursor.
+	eMid := NewEditor(fakeCompleter{[]string{"bar"}})
+	eMid.Insert("foo tail")
+	eMid.cur = 3
+	eMid.Key(Key{Name: KeyTab})
+	if eMid.Text() != "foobar tail" {
+		t.Fatalf("middle-of-line completion = %q, want \"foobar tail\"", eMid.Text())
+	}
+
+	// Completion right after placeholder + text does not cross into placeholder label.
+	rec := &recCompleter{cands: []string{"xt"}}
+	ePh := NewEditor(rec)
+	pasteChip(ePh, "[chip]")
+	ePh.Insert("te")
+	ePh.Key(Key{Name: KeyTab})
+	if rec.tok != "te" || rec.first {
+		t.Fatalf("after placeholder completer got (%q, %v), want (\"te\", false)", rec.tok, rec.first)
+	}
+	if ePh.Text() != "[chip]text" {
+		t.Fatalf("after placeholder text = %q", ePh.Text())
+	}
+}
+
+func TestEditorHistoryDedupeCapAndTransientDownRelease(t *testing.T) {
+	e := NewEditor(nil)
+	// Consecutive dedupe.
+	e.Add("same")
+	e.Add("same")
+	if len(e.history) != 1 {
+		t.Fatalf("dedupe failed: len=%d", len(e.history))
+	}
+	// Cap at histCap (500).
+	for i := 0; i < histCap+5; i++ {
+		e.Add(strings.Repeat("a", (i%10)+1) + string(rune('0'+i%10)) + string(rune('A'+(i/10)%26)) + string(rune('a'+(i/260)%26)))
+	}
+	if len(e.history) != histCap {
+		t.Fatalf("history len = %d, want %d", len(e.history), histCap)
+	}
+
+	// histDown releases transient placeholder pasted onto a recalled history line.
+	e2 := NewEditor(nil)
+	var removed []int
+	e2.SetPlaceholderHandlers(nil, func(id int) { removed = append(removed, id) })
+	e2.Add("first")
+	e2.Add("second")
+	e2.Key(Key{Name: KeyUp})
+	pasteChip(e2, "[transient]")
+	e2.Key(Key{Name: KeyDown})
+	if len(removed) != 1 || removed[0] != 7 {
+		t.Fatalf("histDown did not release transient placeholder: removed=%v", removed)
+	}
+}
+
+func TestNormalizeRunesAndSanitizeLabel(t *testing.T) {
+	if got := string(normalizeRunes("a\tb\x00\x07\nc")); got != "a b\nc" {
+		t.Errorf("normalizeRunes = %q, want %q", got, "a b\nc")
+	}
+	if got := sanitizeLabel("a\nb\rc\td\x00\x07e"); got != "a b c de" {
+		t.Errorf("sanitizeLabel = %q, want %q", got, "a b c de")
+	}
+	if got := sanitizeLabel("\x00\x01\x1f"); got != "[paste]" {
+		t.Errorf("sanitizeLabel control-only = %q, want [paste]", got)
+	}
+	e := NewEditor(nil)
+	if _, _, ok := e.PlaceholderAtCursor(); ok {
+		t.Error("PlaceholderAtCursor on empty editor should be false")
+	}
+}
