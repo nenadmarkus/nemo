@@ -2756,7 +2756,7 @@ func TestEstimateContextTokens(t *testing.T) {
 			map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"a.png"}`}},
 		}}, // 4 + ceil(20/4) = 9
 		{"role": "tool", "tool_call_id": "c1", "content": []any{
-			map[string]any{"type": "text", "text": "a.png: image"}, // 12 -> 3
+			map[string]any{"type": "text", "text": "a.png: image"},                              // 12 -> 3
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": hugeBase64}}, // 1200
 		}}, // 4 + 3 + 1200 = 1207
 	}}
