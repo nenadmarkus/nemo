@@ -852,9 +852,11 @@ func NewGrepTool(filterFactory FilterFactory) Tool {
 			if filterFactory != nil {
 				pf = filterFactory(root)
 			}
+			const maxMatches = 100
 			var out []string
+			truncated := false
 			err = walkTree(root, pf, func(path string) {
-				if len(out) >= 100 {
+				if truncated {
 					return
 				}
 				f, err := os.Open(path)
@@ -875,11 +877,11 @@ func NewGrepTool(filterFactory FilterFactory) Tool {
 				sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 				for i := 1; sc.Scan(); i++ {
 					if re.MatchString(sc.Text()) {
-						out = append(out, fmt.Sprintf("%s:%d: %s", path, i, TruncateUTF8(sc.Text(), 500, " ...")))
-						if len(out) >= 100 {
-							out = append(out, "...[truncated at 100 matches]")
+						if len(out) >= maxMatches {
+							truncated = true
 							break
 						}
+						out = append(out, fmt.Sprintf("%s:%d: %s", path, i, TruncateUTF8(sc.Text(), 500, " ...")))
 					}
 				}
 			})
@@ -888,6 +890,9 @@ func NewGrepTool(filterFactory FilterFactory) Tool {
 			}
 			if len(out) == 0 {
 				return "no matches", nil
+			}
+			if truncated {
+				out = append(out, "...[truncated at 100 matches]")
 			}
 			return strings.Join(out, "\n"), nil
 		},
@@ -932,9 +937,11 @@ func NewFindTool(filterFactory FilterFactory) Tool {
 			if filterFactory != nil {
 				pf = filterFactory(root)
 			}
+			const maxResults = 1000
 			var out []string
+			truncated := false
 			err := walkTree(root, pf, func(p string) {
-				if len(out) >= 1000 {
+				if truncated {
 					return
 				}
 				rel, err := filepath.Rel(root, p)
@@ -945,6 +952,10 @@ func NewFindTool(filterFactory FilterFactory) Tool {
 				base := filepath.Base(p)
 				if match(pattern, base) || match(pattern, rel) ||
 					match(trim, base) || match(trim, rel) {
+					if len(out) >= maxResults {
+						truncated = true
+						return
+					}
 					out = append(out, rel)
 				}
 			})
@@ -954,7 +965,7 @@ func NewFindTool(filterFactory FilterFactory) Tool {
 			if len(out) == 0 {
 				return "no matches", nil
 			}
-			if len(out) >= 1000 {
+			if truncated {
 				out = append(out, "...[truncated at 1000 results]")
 			}
 			return strings.Join(out, "\n"), nil
@@ -982,17 +993,22 @@ func NewLsTool() Tool {
 			if err != nil {
 				return "", err
 			}
+			const maxEntries = 500
 			var out []string
+			truncated := false
 			for _, e := range entries {
+				if len(out) >= maxEntries {
+					truncated = true
+					break
+				}
 				name := e.Name()
 				if e.IsDir() {
 					name += "/"
 				}
 				out = append(out, name)
-				if len(out) >= 500 {
-					out = append(out, "...[truncated at 500 entries]")
-					break
-				}
+			}
+			if truncated {
+				out = append(out, "...[truncated at 500 entries]")
 			}
 			return strings.Join(out, "\n"), nil
 		},
@@ -1012,16 +1028,20 @@ type ExecResult struct {
 // from blocking on prompts.
 func shellCommand(ctx context.Context, command string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
-		return exec.CommandContext(ctx,
+		cmd := exec.CommandContext(ctx,
 			"powershell.exe",
 			"-NoProfile",
 			"-NonInteractive",
 			"-Command",
 			command,
 		)
+		configureShellCommand(cmd)
+		return cmd
 	}
 
-	return exec.CommandContext(ctx, "sh", "-c", command)
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	configureShellCommand(cmd)
+	return cmd
 }
 
 // NewExecTool returns the shell-execution tool: one command under the
@@ -1593,8 +1613,15 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 		if !ok {
 			return
 		}
+		const maxToolCallIndex = 1024
 		idx := 0
 		if i, ok := tcm["index"].(float64); ok {
+			if !(i >= 0 && i < maxToolCallIndex) {
+				if onSystem != nil {
+					onSystem(fmt.Sprintf("skipped tool_call with out-of-range index: %v", i))
+				}
+				return
+			}
 			idx = int(i)
 		}
 		for len(toolCalls) <= idx {
@@ -1632,23 +1659,14 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 		toolCalls[idx] = call
 	}
 
-	reader := bufio.NewReader(r)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return sseResult{streamed: streamed}, fmt.Errorf("stream read error: %v", err)
-		}
-
+	processLine := func(line string) (done bool) {
 		line = strings.TrimRight(line, "\r\n")
-		if line == "" || !strings.HasPrefix(line, "data: ") {
-			continue
+		if line == "" || !strings.HasPrefix(line, "data:") {
+			return false
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+		data := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
 		if data == "[DONE]" {
-			break
+			return true
 		}
 
 		var chunk map[string]any
@@ -1657,7 +1675,7 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 				onSystem(fmt.Sprintf("skipped malformed stream chunk: %s",
 					TruncateUTF8(data, 256, " ...")))
 			}
-			continue
+			return false
 		}
 
 		// The final chunk (empty choices) usually carries the usage
@@ -1669,11 +1687,11 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 		choices, ok := chunk["choices"].([]any)
 		if !ok || len(choices) == 0 {
 			// Empty-choices chunk (e.g. the final usage chunk): nothing else to do.
-			continue
+			return false
 		}
 		first, ok := choices[0].(map[string]any)
 		if !ok {
-			continue
+			return false
 		}
 
 		if fr, ok := first["finish_reason"].(string); ok && fr != "" {
@@ -1789,6 +1807,24 @@ func readSSEStream(r io.Reader, onReasoning, onContent, onSystem func(string)) (
 				}
 			}
 		}
+		return false
+	}
+
+	reader := bufio.NewReader(r)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			if err == io.EOF {
+				if line != "" {
+					processLine(line)
+				}
+				break
+			}
+			return sseResult{streamed: streamed}, fmt.Errorf("stream read error: %v", err)
+		}
+		if processLine(line) {
+			break
+		}
 	}
 
 	if len(content) > 0 {
@@ -1861,25 +1897,47 @@ func llmCallStream(
 		resp, err = httpClient.Do(req)
 		if err == nil {
 			if resp.StatusCode != http.StatusOK {
+				nonRetryable := resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500
 				var respBody []byte
-				respBody, err = readCapped(resp.Body, maxLLMResponseBytes)
-				resp.Body.Close()
-				cancel()
-				if err == nil {
-					apiErr := &APIError{
-						StatusCode: resp.StatusCode,
-						Status:     resp.Status,
-						Body:       strings.TrimSpace(string(respBody)),
-					}
-					if onSystem != nil {
-						onSystem(apiErr.Error())
-					}
-					if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+				if nonRetryable {
+					respBody, err = io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes+1))
+					resp.Body.Close()
+					cancel()
+					if err == nil {
+						bodyStr := string(respBody)
+						if int64(len(respBody)) > maxLLMResponseBytes {
+							bodyStr = TruncateUTF8(bodyStr, int(maxLLMResponseBytes), " ...[truncated]")
+						}
+						apiErr := &APIError{
+							StatusCode: resp.StatusCode,
+							Status:     resp.Status,
+							Body:       strings.TrimSpace(bodyStr),
+						}
+						if onSystem != nil {
+							onSystem(apiErr.Error())
+						}
 						return sseResult{}, apiErr
 					}
-					err = apiErr
-				} else if onSystem != nil {
-					onSystem(fmt.Sprintf("upstream %s: %v", resp.Status, err))
+					if onSystem != nil {
+						onSystem(fmt.Sprintf("upstream %s: %v", resp.Status, err))
+					}
+				} else {
+					respBody, err = readCapped(resp.Body, maxLLMResponseBytes)
+					resp.Body.Close()
+					cancel()
+					if err == nil {
+						apiErr := &APIError{
+							StatusCode: resp.StatusCode,
+							Status:     resp.Status,
+							Body:       strings.TrimSpace(string(respBody)),
+						}
+						if onSystem != nil {
+							onSystem(apiErr.Error())
+						}
+						err = apiErr
+					} else if onSystem != nil {
+						onSystem(fmt.Sprintf("upstream %s: %v", resp.Status, err))
+					}
 				}
 			} else {
 				res, readErr := readSSEStream(resp.Body, onReasoning, onContent, onSystem)
@@ -1931,15 +1989,14 @@ func llmCallStream(
 // itself failed. Malformed entries are reported back to the model instead of
 // being forwarded as an empty message.
 func handleToolCall(ctx context.Context, registry map[string]Tool, i int, tci any) (callID string, out string, callErr error) {
+	callID = toolCallID(tci, i)
 	call, ok := tci.(map[string]any)
 	if !ok {
 		if raw, err := json.Marshal(tci); err == nil {
-			return "", fmt.Sprintf("invalid tool call: %s", TruncateUTF8(string(raw), 512, " ...")), nil
+			return callID, fmt.Sprintf("invalid tool call: %s", TruncateUTF8(string(raw), 512, " ...")), nil
 		}
-		return "", "invalid tool call: expected an object with id and function", nil
+		return callID, "invalid tool call: expected an object with id and function", nil
 	}
-
-	callID = toolCallID(call, i)
 
 	fn, ok := call["function"].(map[string]any)
 	if !ok {
@@ -2118,8 +2175,10 @@ func processToolCalls(
 			onToolStart(toolCallID(tci, i), name, argStr)
 		}
 		if lookupTool(registry, tci).Mutating {
-			// Inline: at most one mutating call runs at any moment, in
-			// issue order, while any parallel reads continue alongside.
+			// Wait for any earlier in-flight non-mutating calls before
+			// running a mutating call inline, so [read(f), write(f)] in
+			// one batch cannot race.
+			wg.Wait()
 			results[i] = runOneToolCall(ctx, registry, i, tci)
 			continue
 		}
@@ -2134,10 +2193,16 @@ func processToolCalls(
 	wg.Wait()
 
 	display := displayFrom(ctx)
+	attach := attachFrom(ctx)
 	for _, r := range results {
 		for _, d := range r.displays {
 			if display != nil {
 				display(d)
+			}
+		}
+		if attach != nil {
+			for _, img := range r.images {
+				attach(img)
 			}
 		}
 		if onToolEnd != nil {
@@ -2554,11 +2619,11 @@ func (ag *Agent) Run(
 		// No (or malformed) tool_calls: the streamed content is the answer.
 		if len(toolCalls) == 0 {
 			if msg["content"] == nil {
+				// Drop the empty assistant message so history never keeps
+				// an empty assistant stub (whether nudging or failing).
+				s.Messages = s.Messages[:len(s.Messages)-1]
 				if nudges < maxNudges {
 					nudges++
-					// Drop the empty assistant message and poke the model;
-					// the nudge stays in history after recovery.
-					s.Messages = s.Messages[:len(s.Messages)-1]
 					if onSystem != nil {
 						onSystem(fmt.Sprintf("empty reply (finish_reason: %q); nudging the model to answer",
 							res.finishReason))
