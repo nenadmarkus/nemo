@@ -32,6 +32,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"os/signal"
 	"path"
@@ -120,7 +121,12 @@ const subagentMaxIterations = 25
 // subagent's registry is simply DefaultTools without the delegation
 // tool itself, so delegation cannot recurse.
 func buildAgent(cfg config) *nemo.Agent {
-	ag := &nemo.Agent{
+	ag, _ := buildAgents(cfg)
+	return ag
+}
+
+func buildAgents(cfg config) (root, sub *nemo.Agent) {
+	root = &nemo.Agent{
 		Name:          "root",
 		Endpoint:      cfg.BaseURL,
 		APIKey:        cfg.APIKey,
@@ -133,7 +139,7 @@ func buildAgent(cfg config) *nemo.Agent {
 		Compaction:    cfg.Compaction,
 		SystemPrompt:  nemo.ResolveSystemPrompt(cfg.SystemPrompt),
 	}
-	sub := &nemo.Agent{
+	sub = &nemo.Agent{
 		Name:              "subagent",
 		Endpoint:          cfg.BaseURL,
 		APIKey:            cfg.APIKey,
@@ -147,8 +153,8 @@ func buildAgent(cfg config) *nemo.Agent {
 		Compaction:        cfg.Compaction,
 		SystemPrompt:      nemo.ResolveSystemPrompt(cfg.SystemPrompt) + "\n\n" + subagentAddendum,
 	}
-	ag.Tools = append(ag.Tools, nemo.NewSubagentTool(sub))
-	return ag
+	root.Tools = append(root.Tools, nemo.NewSubagentTool(sub))
+	return root, sub
 }
 
 // ---------------------------------------------------------------------------
@@ -272,8 +278,9 @@ func webpImageURL(ctx context.Context, path string) (string, error) {
 	const maxImageDimension = 2000
 	if w > maxImageDimension || h > maxImageDimension {
 		scale := float64(maxImageDimension) / float64(max(w, h))
-		dst := image.NewRGBA(image.Rect(0, 0,
-			int(float64(w)*scale), int(float64(h)*scale)))
+		newW := max(1, int(float64(w)*scale))
+		newH := max(1, int(float64(h)*scale))
+		dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
 		draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
 		src = dst
 	}
@@ -436,20 +443,200 @@ func normalizeTLSArgs(fs *flag.FlagSet, args []string) []string {
 	return out
 }
 
+// streamRenderer renders reasoning/output/tool/system/diff blocks to stdout
+// and stderr, each starting on a fresh line with its own header so phases are
+// unmistakable.
+type streamRenderer struct {
+	stdout       io.Writer
+	stderr       io.Writer
+	currentBlock int
+	printedAny   bool
+	lineOpen     bool
+}
+
+const (
+	blockNone      = 0
+	blockReasoning = 1
+	blockOutput    = 2
+	blockTool      = 3
+	blockSystem    = 4
+)
+
+func newStreamRenderer(stdout, stderr io.Writer) *streamRenderer {
+	return &streamRenderer{stdout: stdout, stderr: stderr}
+}
+
+// emitLine writes a line to stdout; lineOpen tracks whether the last stdout
+// write ended with a newline.
+func (r *streamRenderer) emitLine(s string) {
+	fmt.Fprintln(r.stdout, s)
+	r.lineOpen = true
+}
+
+func (r *streamRenderer) closeLine() {
+	if !r.lineOpen {
+		r.emitLine("")
+	}
+}
+
+// beginStdout starts a reasoning/output/tool block on stdout.
+func (r *streamRenderer) beginStdout(kind int, header string) {
+	if r.currentBlock == kind {
+		return
+	}
+	r.closeLine()
+	if r.printedAny {
+		r.emitLine("")
+	}
+	r.emitLine(header)
+	r.printedAny = true
+	r.currentBlock = kind
+}
+
+func (r *streamRenderer) onReasoning(s string) {
+	r.beginStdout(blockReasoning, "[reasoning]")
+	fmt.Fprint(r.stdout, s)
+	r.lineOpen = false
+}
+
+func (r *streamRenderer) onContent(s string) {
+	r.beginStdout(blockOutput, "[output]")
+	fmt.Fprint(r.stdout, s)
+	r.lineOpen = false
+}
+
+func (r *streamRenderer) onSystem(s string) {
+	if r.currentBlock != blockSystem {
+		r.closeLine()
+		if r.printedAny {
+			fmt.Fprintln(r.stderr, "")
+		}
+		r.printedAny = true
+		r.currentBlock = blockSystem
+	}
+	oneLine := strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	fmt.Fprintf(r.stderr, "[system] %s\n", nemo.TruncateUTF8(oneLine, 1024, " ..."))
+}
+
+func (r *streamRenderer) onToolStart(callID, name, args string) {
+	label := name
+	if callID != "" {
+		label = callID + " " + name
+	}
+	// Each tool call is its own block; force a fresh header per call so
+	// parallel calls in one batch stay visually separate.
+	r.currentBlock = blockNone
+	r.beginStdout(blockTool, "[tool: "+label+"]")
+	argOneLine := strings.ReplaceAll(args, "\n", " ")
+	r.emitLine(nemo.TruncateUTF8(argOneLine, 128, " ..."))
+}
+
+func (r *streamRenderer) onToolEnd(callID, name, args string, ok bool, detail string) {
+	label := name
+	if callID != "" {
+		label = callID + " " + name
+	}
+	// Re-open the header: a diff preview may have interrupted the block
+	// since the start callback, and the label re-anchors the result.
+	r.beginStdout(blockTool, "[tool: "+label+"]")
+	if ok {
+		r.emitLine("ok:")
+		r.emitLine(nemo.TruncateUTF8(detail, 128, " ..."))
+	} else {
+		r.emitLine("error:")
+		r.emitLine(nemo.TruncateUTF8(detail, 512, " ..."))
+	}
+	// Each tool call is its own block; the next phase starts fresh.
+	r.currentBlock = blockNone
+}
+
+// onDiff renders a write/edit diff block on stdout.
+func (r *streamRenderer) onDiff(s string) {
+	r.closeLine()
+	if r.printedAny {
+		fmt.Fprintln(r.stdout, "")
+	}
+	fmt.Fprint(r.stdout, s)
+	if !strings.HasSuffix(s, "\n") {
+		fmt.Fprintln(r.stdout, "")
+	}
+	r.printedAny = true
+	// Each diff is its own block; the next phase starts fresh.
+	r.currentBlock = blockNone
+	r.lineOpen = true
+}
+
+// reportUsage prints the token/cost delta for a turn that started when
+// session usage stood at uBefore, plus session totals; silent when the
+// provider reports no usage.
+func reportUsage(stderr io.Writer, s *nemo.Session, uBefore nemo.Usage) {
+	if turn := s.Usage.Delta(uBefore); turn.PromptTokens > 0 || turn.CompletionTokens > 0 {
+		fmt.Fprintf(stderr, "[usage] turn: %s | session: %s\n", turn, s.Usage)
+	}
+}
+
+type cliDeps struct {
+	stdin   io.Reader
+	stdout  io.Writer
+	stderr  io.Writer
+	sigCh   <-chan os.Signal
+	isTTY   func() bool
+	runTUI  func(*nemo.Agent) error
+	runTurn func(
+		ctx context.Context,
+		root *nemo.Agent,
+		s *nemo.Session,
+		input string,
+		onReasoning, onContent, onSystem func(string),
+		onToolStart func(callID, name, args string),
+		onToolEnd func(callID, name, args string, ok bool, detail string),
+	) error
+}
+
 func main() {
-	configPath := flag.String("config", "", "path to a JSON config file, or the JSON config text itself")
-	task := flag.String("task", "", "one-shot mode: run a single instruction and exit; "+
+	os.Exit(runCLI(os.Args[1:], cliDeps{
+		stdin:  os.Stdin,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+		isTTY:  func() bool { return terminal.Probe(os.Stdin) },
+		runTUI: tui.Run,
+	}))
+}
+
+func runCLI(args []string, deps cliDeps) int {
+	stdin := deps.stdin
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+	stdout := deps.stdout
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	stderr := deps.stderr
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
+	fs := flag.NewFlagSet("nemo", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to a JSON config file, or the JSON config text itself")
+	task := fs.String("task", "", "one-shot mode: run a single instruction and exit; "+
 		"<string> is a path to an instruction file if it exists on disk, otherwise the instruction text itself")
-	outputPath := flag.String("output", "", "write only the final assistant answer to this file (requires -task)")
-	plain := flag.Bool("plain", false, "use the plain line-based REPL instead of the TUI")
-	serveAddr := flag.String("serve", "", "headless HTTP/SSE remote control listen address (host:port)")
-	noAuth := flag.Bool("no-auth", false, "disable built-in bearer token authentication (requires -serve)")
-	tlsSpec := flag.String("tls", "", "enable HTTPS for -serve: combined cert+key PEM file, cert.pem,key.pem for separate files, or no value for a self-signed certificate")
-	flag.CommandLine.Parse(normalizeTLSArgs(flag.CommandLine, os.Args[1:]))
+	outputPath := fs.String("output", "", "write only the final assistant answer to this file (requires -task)")
+	plain := fs.Bool("plain", false, "use the plain line-based REPL instead of the TUI")
+	serveAddr := fs.String("serve", "", "headless HTTP/SSE remote control listen address (host:port)")
+	noAuth := fs.Bool("no-auth", false, "disable built-in bearer token authentication (requires -serve)")
+	tlsSpec := fs.String("tls", "", "enable HTTPS for -serve: combined cert+key PEM file, cert.pem,key.pem for separate files, or no value for a self-signed certificate")
+	if err := fs.Parse(normalizeTLSArgs(fs, args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	if err := validateFlags(*serveAddr, *noAuth, *tlsSpec, *task, *outputPath, *plain); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
 	}
 
 	selfSignedTLS := *tlsSpec == selfSignedTLSSentinel
@@ -458,15 +645,15 @@ func main() {
 		var err error
 		tlsCert, tlsKey, err = resolveTLSFiles(*tlsSpec)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
 		}
 	}
 
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
 	}
 
 	root := buildAgent(cfg)
@@ -476,171 +663,98 @@ func main() {
 		if !*noAuth {
 			token, err = remote.GenerateToken()
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "error:", err)
-				os.Exit(1)
+				fmt.Fprintln(stderr, "error:", err)
+				return 1
 			}
 		}
 		srv, err := remote.NewServer(root, remote.ServerOptions{Token: token})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		var ctx context.Context
+		var stop context.CancelFunc
+		if deps.sigCh != nil {
+			ctx, stop = context.WithCancel(context.Background())
+			go func() {
+				select {
+				case <-deps.sigCh:
+					stop()
+				case <-ctx.Done():
+				}
+			}()
+		} else {
+			ctx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		}
 		defer stop()
 		var serveErr error
 		if selfSignedTLS {
-			serveErr = srv.ListenAndServeSelfSignedTLS(ctx, *serveAddr, os.Stdout, os.Stderr)
+			serveErr = srv.ListenAndServeSelfSignedTLS(ctx, *serveAddr, stdout, stderr)
 		} else if tlsCert != "" {
-			serveErr = srv.ListenAndServeTLS(ctx, *serveAddr, tlsCert, tlsKey, os.Stdout, os.Stderr)
+			serveErr = srv.ListenAndServeTLS(ctx, *serveAddr, tlsCert, tlsKey, stdout, stderr)
 		} else {
-			serveErr = srv.ListenAndServe(ctx, *serveAddr, os.Stdout, os.Stderr)
+			serveErr = srv.ListenAndServe(ctx, *serveAddr, stdout, stderr)
 		}
 		if serveErr != nil {
-			fmt.Fprintln(os.Stderr, "error:", serveErr)
-			os.Exit(1)
+			fmt.Fprintln(stderr, "error:", serveErr)
+			return 1
 		}
-		return
+		return 0
+	}
+
+	isTTY := deps.isTTY
+	if isTTY == nil {
+		isTTY = func() bool {
+			if f, ok := stdin.(*os.File); ok {
+				return terminal.Probe(f)
+			}
+			return false
+		}
+	}
+	runTUI := deps.runTUI
+	if runTUI == nil {
+		runTUI = tui.Run
 	}
 
 	// TUI when stdin is a terminal (and not -plain/-task); the plain REPL
 	// below stays the fallback for non-tty use and other platforms.
-	if *task == "" && !*plain && terminal.Probe(os.Stdin) {
-		if err := tui.Run(root); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
+	if *task == "" && !*plain && isTTY() {
+		if err := runTUI(root); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
 		}
-		return
+		return 0
 	}
 
-	// Stream callbacks: render reasoning/output/tool/system blocks, each
-	// starting on a fresh line with its own header so phases are unmistakable.
-	const (
-		blockNone      = 0
-		blockReasoning = 1
-		blockOutput    = 2
-		blockTool      = 3
-		blockSystem    = 4
-	)
-	currentBlock := blockNone
-	printedAny := false
-	lineOpen := false
-
-	// stdout primitives; lineOpen tracks whether the last stdout write ended
-	// with a newline.
-	emitLine := func(s string) {
-		fmt.Fprintln(os.Stdout, s)
-		lineOpen = true
-	}
-	closeLine := func() {
-		if !lineOpen {
-			emitLine("")
-		}
-	}
-
-	// beginStdout starts a reasoning/output/tool block on stdout.
-	beginStdout := func(kind int, header string) {
-		if currentBlock == kind {
-			return
-		}
-		closeLine()
-		if printedAny {
-			emitLine("")
-		}
-		emitLine(header)
-		printedAny = true
-		currentBlock = kind
-	}
-
-	onReasoning := func(s string) {
-		beginStdout(blockReasoning, "[reasoning]")
-		fmt.Fprint(os.Stdout, s)
-		lineOpen = false
-	}
-
-	onContent := func(s string) {
-		beginStdout(blockOutput, "[output]")
-		fmt.Fprint(os.Stdout, s)
-		lineOpen = false
-	}
-
-	onSystem := func(s string) {
-		if currentBlock != blockSystem {
-			closeLine()
-			if printedAny {
-				fmt.Fprintln(os.Stderr, "")
-			}
-			printedAny = true
-			currentBlock = blockSystem
-		}
-		oneLine := strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
-		fmt.Fprintf(os.Stderr, "[system] %s\n", nemo.TruncateUTF8(oneLine, 1024, " ..."))
-	}
-
-	onToolStart := func(callID, name, args string) {
-		label := name
-		if callID != "" {
-			label = callID + " " + name
-		}
-		// Each tool call is its own block; force a fresh header per call so
-		// parallel calls in one batch stay visually separate.
-		currentBlock = blockNone
-		beginStdout(blockTool, "[tool: "+label+"]")
-		argOneLine := strings.ReplaceAll(args, "\n", " ")
-		emitLine(nemo.TruncateUTF8(argOneLine, 128, " ..."))
-	}
-
-	onToolEnd := func(callID, name, args string, ok bool, detail string) {
-		label := name
-		if callID != "" {
-			label = callID + " " + name
-		}
-		// Re-open the header: a diff preview may have interrupted the block
-		// since the start callback, and the label re-anchors the result.
-		beginStdout(blockTool, "[tool: "+label+"]")
-		if ok {
-			emitLine("ok:")
-			emitLine(nemo.TruncateUTF8(detail, 128, " ..."))
-		} else {
-			emitLine("error:")
-			emitLine(nemo.TruncateUTF8(detail, 512, " ..."))
-		}
-		// Each tool call is its own block; the next phase starts fresh.
-		currentBlock = blockNone
-	}
-
-	// onDiff renders a write/edit diff block on stdout.
-	onDiff := func(s string) {
-		closeLine()
-		if printedAny {
-			fmt.Fprintln(os.Stdout, "")
-		}
-		fmt.Fprint(os.Stdout, s)
-		if !strings.HasSuffix(s, "\n") {
-			fmt.Fprintln(os.Stdout, "")
-		}
-		printedAny = true
-		// Each diff is its own block; the next phase starts fresh.
-		currentBlock = blockNone
-		lineOpen = true
-	}
-
+	renderer := newStreamRenderer(stdout, stderr)
 	s := nemo.NewSession()
+
+	runTurn := deps.runTurn
+	if runTurn == nil {
+		runTurn = func(
+			ctx context.Context,
+			root *nemo.Agent,
+			s *nemo.Session,
+			input string,
+			onReasoning, onContent, onSystem func(string),
+			onToolStart func(callID, name, args string),
+			onToolEnd func(callID, name, args string, ok bool, detail string),
+		) error {
+			return root.Run(ctx, s, input, onReasoning, onContent, onSystem, onToolStart, onToolEnd)
+		}
+	}
 
 	// Signals: Ctrl-C/SIGTERM during a run cancels just that turn; at the
 	// prompt it discards the pending line (the tty does that anyway) and a
 	// second consecutive press exits. Default signal disposition is never
 	// relied on, so a stray SIGINT cannot kill the session. One-shot mode
 	// reuses the channel to cancel its single turn.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
-	// reportUsage prints the token/cost delta for a turn that started when
-	// session usage stood at uBefore, plus session totals; silent when the
-	// provider reports no usage.
-	reportUsage := func(uBefore nemo.Usage) {
-		if turn := s.Usage.Delta(uBefore); turn.PromptTokens > 0 || turn.CompletionTokens > 0 {
-			fmt.Fprintf(os.Stderr, "[usage] turn: %s | session: %s\n", turn, s.Usage)
-		}
+	sigCh := deps.sigCh
+	if sigCh == nil {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(ch)
+		sigCh = ch
 	}
 
 	// One-shot mode: -task <string> names a file on disk (instruction read
@@ -651,17 +765,17 @@ func main() {
 		if _, err := os.Stat(*task); err == nil {
 			data, err := os.ReadFile(*task)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "error:", err)
-				os.Exit(1)
+				fmt.Fprintln(stderr, "error:", err)
+				return 1
 			}
 			instruction = strings.TrimSpace(string(data))
 		}
 		if instruction == "" {
-			fmt.Fprintln(os.Stderr, "error: --task: instruction is empty")
-			os.Exit(1)
+			fmt.Fprintln(stderr, "error: --task: instruction is empty")
+			return 1
 		}
 
-		baseCtx := nemo.WithDisplay(context.Background(), onDiff)
+		baseCtx := nemo.WithDisplay(context.Background(), renderer.onDiff)
 		// A task turn is unbounded: only a signal (or process exit) can end it.
 		turnCtx, cancel := context.WithCancel(baseCtx)
 		cp := s.Checkpoint()
@@ -669,8 +783,9 @@ func main() {
 
 		runDone := make(chan error, 1)
 		go func() {
-			runDone <- root.Run(turnCtx, s, instruction,
-				onReasoning, onContent, onSystem, onToolStart, onToolEnd)
+			runDone <- runTurn(turnCtx, root, s, instruction,
+				renderer.onReasoning, renderer.onContent, renderer.onSystem,
+				renderer.onToolStart, renderer.onToolEnd)
 		}()
 
 		var err error
@@ -690,66 +805,72 @@ func main() {
 			// finished is left in the session.
 			s.Rollback(cp)
 			if interrupted {
-				fmt.Fprintln(os.Stderr, "\n[interrupted; turn dropped]")
+				fmt.Fprintln(stderr, "\n[interrupted; turn dropped]")
 			} else {
-				fmt.Fprintln(os.Stderr, "error:", err)
+				fmt.Fprintln(stderr, "error:", err)
 			}
-			os.Exit(1)
+			return 1
 		}
-		reportUsage(uBefore)
-		fmt.Println()
+		reportUsage(stderr, s, uBefore)
+		fmt.Fprintln(stdout)
 		if *outputPath != "" {
 			if err := writeFinalAnswer(*outputPath, s.FinalAnswer()); err != nil {
-				fmt.Fprintln(os.Stderr, "error:", err)
-				os.Exit(1)
+				fmt.Fprintln(stderr, "error:", err)
+				return 1
 			}
 		}
-		os.Exit(0)
+		return 0
 	}
 
-	fmt.Println("nemo: turn-based coding assistant (Ctrl+C aborts a turn; exit or Ctrl-D to quit)")
-	fmt.Printf("nemo: model=%s base=%s\n", root.Model, root.Endpoint)
+	fmt.Fprintln(stdout, "nemo: turn-based coding assistant (Ctrl+C aborts a turn; exit or Ctrl-D to quit)")
+	fmt.Fprintf(stdout, "nemo: model=%s base=%s\n", root.Model, root.Endpoint)
 	if strings.TrimSpace(cfg.SystemPrompt) != "" {
-		fmt.Println("nemo: custom system prompt in effect")
+		fmt.Fprintln(stdout, "nemo: custom system prompt in effect")
 	}
 
 	// stdin is read from a goroutine so the prompt can select on input
 	// and signals at once.
 	lines := make(chan string)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		sc := bufio.NewScanner(os.Stdin)
+		defer close(lines)
+		sc := bufio.NewScanner(stdin)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for sc.Scan() {
-			lines <- sc.Text()
+			select {
+			case lines <- sc.Text():
+			case <-done:
+				return
+			}
 		}
-		close(lines)
 	}()
 
 	idleInterrupts := 0
 	for {
-		fmt.Print("\n> ")
+		fmt.Fprint(stdout, "\n> ")
 		var input string
 		select {
 		case line, ok := <-lines:
 			if !ok { // EOF (Ctrl-D)
-				fmt.Println()
-				return
+				fmt.Fprintln(stdout)
+				return 0
 			}
 			input = strings.TrimSpace(line)
 		case <-sigCh:
 			idleInterrupts++
 			if idleInterrupts >= 2 {
-				fmt.Println("\nbye")
-				return
+				fmt.Fprintln(stdout, "\nbye")
+				return 0
 			}
-			fmt.Fprintln(os.Stderr, "\n(to quit: Ctrl+D or \"exit\"; during a run, Ctrl+C aborts the turn)")
+			fmt.Fprintln(stderr, "\n(to quit: Ctrl+D or \"exit\"; during a run, Ctrl+C aborts the turn)")
 			continue
 		}
 		if input == "" {
 			continue
 		}
 		if input == "exit" || input == "quit" {
-			return
+			return 0
 		}
 		idleInterrupts = 0
 
@@ -757,15 +878,16 @@ func main() {
 		// it, and the select below can cancel it on a signal without touching
 		// the session or the process. The display emitter rides in the ctx so
 		// write/edit can print diffs without a special result channel.
-		baseCtx := nemo.WithDisplay(context.Background(), onDiff)
+		baseCtx := nemo.WithDisplay(context.Background(), renderer.onDiff)
 		turnCtx, cancel := context.WithTimeout(baseCtx, 60*time.Minute)
 		cp := s.Checkpoint()
 		uBefore := s.Usage
 
 		runDone := make(chan error, 1)
 		go func() {
-			runDone <- root.Run(turnCtx, s, input,
-				onReasoning, onContent, onSystem, onToolStart, onToolEnd)
+			runDone <- runTurn(turnCtx, root, s, input,
+				renderer.onReasoning, renderer.onContent, renderer.onSystem,
+				renderer.onToolStart, renderer.onToolEnd)
 		}()
 
 		var err error
@@ -779,8 +901,8 @@ func main() {
 			// A second press while unwinding means "really quit".
 			select {
 			case <-sigCh:
-				fmt.Println("\nbye")
-				return
+				fmt.Fprintln(stdout, "\nbye")
+				return 0
 			default:
 			}
 		}
@@ -791,19 +913,19 @@ func main() {
 			// results) so the history stays valid for the next turn.
 			s.Rollback(cp)
 			if interrupted {
-				fmt.Fprintln(os.Stderr, "\n[interrupted; turn dropped]")
+				fmt.Fprintln(stderr, "\n[interrupted; turn dropped]")
 			} else {
-				fmt.Fprintln(os.Stderr, "error:", err)
+				fmt.Fprintln(stderr, "error:", err)
 			}
-			reportUsage(uBefore)
+			reportUsage(stderr, s, uBefore)
 			continue
 		}
 		if interrupted {
 			// Race: the turn completed before the cancel took effect.
-			fmt.Fprintln(os.Stderr, "\n[turn completed before interrupt; kept]")
+			fmt.Fprintln(stderr, "\n[turn completed before interrupt; kept]")
 		}
-		reportUsage(uBefore)
+		reportUsage(stderr, s, uBefore)
 
-		fmt.Println()
+		fmt.Fprintln(stdout)
 	}
 }
