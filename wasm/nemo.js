@@ -29,35 +29,51 @@
 (function (global) {
 	"use strict";
 
+	// Capture this script's directory synchronously at evaluation time,
+	// while document.currentScript is still populated.
+	const SCRIPT_DIR = (() => {
+		const el = typeof document !== "undefined" ? document.currentScript : null;
+		return el && el.src ? el.src.replace(/[^/]*$/, "") : "";
+	})();
+
 	let api = null;
+	let loading = null;
 
 	// load(instantiate?) returns the wasm-backed API, instantiating the
-	// module on the first call; instantiate defaults to a loader that
+	// module on the first call (deduplicating concurrent calls, and
+	// allowing retry after failure); instantiate defaults to a loader that
 	// fetches ./wasm_exec.js and ./nemo.wasm relative to this file.
-	async function load(instantiate) {
-		if (api) return api;
-		await (instantiate || defaultInstantiate)();
-		if (!global.nemo || typeof global.nemo.startRun !== "function") {
-			throw new Error("nemo.wasm did not install globalThis.nemo");
-		}
-		api = new NemoApi(global.nemo);
-		return api;
+	function load(instantiate) {
+		if (api) return Promise.resolve(api);
+		if (loading) return loading;
+		loading = (async () => {
+			try {
+				await (instantiate || defaultInstantiate)();
+				if (!global.nemo || typeof global.nemo.startRun !== "function") {
+					throw new Error("nemo.wasm did not install globalThis.nemo");
+				}
+				api = new NemoApi(global.nemo);
+				return api;
+			} catch (err) {
+				loading = null;
+				throw err;
+			}
+		})();
+		return loading;
 	}
 
 	async function defaultInstantiate() {
-		await loadScript(scriptDir() + "wasm_exec.js");
+		await loadScript(SCRIPT_DIR + "wasm_exec.js");
 		// ArrayBuffer + instantiate (not instantiateStreaming): works
 		// regardless of the server's wasm Content-Type.
-		const bytes = await (await fetch(scriptDir() + "nemo.wasm")).arrayBuffer();
+		const resp = await fetch(SCRIPT_DIR + "nemo.wasm");
+		if (!resp.ok) {
+			throw new Error(`failed to fetch nemo.wasm: HTTP ${resp.status} ${resp.statusText}`);
+		}
+		const bytes = await resp.arrayBuffer();
 		const go = new global.Go();
 		const { instance } = await WebAssembly.instantiate(bytes, go.importObject);
 		go.run(instance); // no await: wasm main parks forever by design
-	}
-
-	// scriptDir is this file's directory, with trailing slash.
-	function scriptDir() {
-		const el = document.currentScript;
-		return el && el.src ? el.src.replace(/[^/]*$/, "") : "";
 	}
 
 	function loadScript(src) {
@@ -89,14 +105,14 @@
 			});
 		}
 
-		// registerTool(spec) adds a tool. spec = {name, description,
+		// registerTool(spec) adds or replaces a tool. spec = {name, description,
 		// parameters (JSON-schema object, optional), mutating (bool),
-		// run(args) -> string | {result} | {error}, possibly async}.
+		// run(args) -> string | {result} | {error} | plain object/array, possibly async}.
 		registerTool(spec) {
-			if (!spec || typeof spec.name !== "string" || typeof spec.run !== "function") {
-				throw new Error("tool spec needs name and run(args)");
+			if (!spec || typeof spec.name !== "string" || !spec.name.trim() || typeof spec.run !== "function") {
+				throw new Error("tool spec needs non-empty name and run(args)");
 			}
-			this.raw.registerTool(
+			const err = this.raw.registerTool(
 				spec.name,
 				spec.description || "",
 				JSON.stringify(spec.parameters || { type: "object", properties: {} }),
@@ -104,12 +120,22 @@
 				argsJSON => Promise.resolve()
 					.then(() => spec.run(JSON.parse(argsJSON)))
 					.then(
-						out => (out && typeof out === "object" && !Array.isArray(out))
-							? out
-							: { result: String(out) },
+						out => {
+							if (out && typeof out === "object") {
+								if (!Array.isArray(out) && (
+									Object.prototype.hasOwnProperty.call(out, "result") ||
+									Object.prototype.hasOwnProperty.call(out, "error")
+								)) {
+									return out;
+								}
+								return { result: JSON.stringify(out) };
+							}
+							return { result: String(out) };
+						},
 						err => ({ error: errMessage(err) })
 					)
 			);
+			if (err) throw new Error(err);
 			return this;
 		}
 
@@ -148,7 +174,9 @@
 			this.api = api;
 			this._config = config;
 			this._listeners = {};
-			this.done = new Promise(resolve => { this._resolveDone = resolve; });
+			this._donePending = false;
+			this._resolveDone = null;
+			this._newDone();
 		}
 
 		// on(kind, fn) subscribes; kind = reasoning | content | system |
@@ -166,24 +194,28 @@
 
 		// send(message, config?) appends a follow-up turn on the same
 		// conversation. config defaults to the one this run started with.
+		// If a prior turn is still in flight, its done promise resolves
+		// cleanly with {run, error: "superseded", superseded: true}.
 		// Returns the new done promise.
 		send(message, config) {
 			const cfg = config || this._config;
-			this.done = new Promise(resolve => { this._resolveDone = resolve; });
+			const done = this._newDone();
 			const id = this.api.raw.send(this.id, JSON.stringify(cfg), message);
 			if (id >= 0) this._config = cfg;
-			return this.done;
+			return done;
 		}
 
 		// compact(instructions?, config?) compacts older session history.
 		// config defaults to the one this run started with.
+		// If a prior turn is still in flight, its done promise resolves
+		// cleanly with {run, error: "superseded", superseded: true}.
 		// Returns the new done promise.
 		compact(instructions, config) {
 			const cfg = config || this._config;
-			this.done = new Promise(resolve => { this._resolveDone = resolve; });
+			const done = this._newDone();
 			const id = this.api.raw.compact(this.id, JSON.stringify(cfg), instructions || "");
 			if (id >= 0) this._config = cfg;
-			return this.done;
+			return done;
 		}
 
 		// cancel aborts the running turn; done then resolves with the
@@ -196,11 +228,30 @@
 		// usage() returns the session's cumulative token/cost accounting.
 		usage() { return JSON.parse(this.api.raw.usage(this.id) || "{}"); }
 
+		_newDone() {
+			if (this._donePending && this._resolveDone) {
+				const prev = this._resolveDone;
+				this._donePending = false;
+				this._resolveDone = null;
+				prev({ run: this.id, error: "superseded", superseded: true });
+			}
+			this._donePending = true;
+			this.done = new Promise(resolve => { this._resolveDone = resolve; });
+			return this.done;
+		}
+
 		_emit(kind, ev) {
 			const l = this._listeners[kind];
 			if (l) for (const fn of l) fn(ev);
 		}
-		_done(ev) { this._resolveDone(ev); }
+		_done(ev) {
+			if (this._donePending && this._resolveDone) {
+				const resolve = this._resolveDone;
+				this._donePending = false;
+				this._resolveDone = null;
+				resolve(ev);
+			}
+		}
 	}
 
 	function errMessage(err) {

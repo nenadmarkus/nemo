@@ -88,7 +88,20 @@ const browserTools = [
 		parameters: { type: "object", properties: {} },
 		run: () => new Promise((resolve, reject) =>
 			navigator.geolocation.getCurrentPosition(
-				p => resolve({ result: JSON.stringify(p.coords) }),
+				p => {
+					const c = p.coords;
+					resolve({
+						result: JSON.stringify({
+							latitude: c.latitude,
+							longitude: c.longitude,
+							accuracy: c.accuracy,
+							altitude: c.altitude,
+							altitudeAccuracy: c.altitudeAccuracy,
+							heading: c.heading,
+							speed: c.speed,
+						}),
+					});
+				},
 				e => reject(new Error(e.message)))),
 	},
 	{
@@ -96,11 +109,23 @@ const browserTools = [
 		description: "open a URL in a new tab (popup blockers may interfere)",
 		parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
 		mutating: true,
-		run: (args) => { window.open(args.url, "_blank", "noopener"); return "opened " + args.url; },
+		run: (args) => {
+			let parsed;
+			try {
+				parsed = new URL(args.url);
+			} catch {
+				return { error: "invalid URL: " + args.url };
+			}
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+				return { error: `unsupported URL scheme: ${parsed.protocol} (only http: and https: are allowed)` };
+			}
+			window.open(parsed.href, "_blank", "noopener");
+			return "opened " + parsed.href;
+		},
 	},
 ];
 
-let nemo = null, run = null;
+let nemo = null, run = null, resetStream = () => {};
 
 // loadConfig reads + validates the config box (persisted in localStorage).
 function loadConfig() {
@@ -123,6 +148,7 @@ async function startTurn(text) {
 	if (!cfg) return;
 	$("send").disabled = true;
 	$("stop").hidden = false;
+	resetStream();
 	try {
 		if (!run) {
 			run = nemo.run(cfg, text);
@@ -140,6 +166,7 @@ async function startTurn(text) {
 
 function watchDone(done) {
 	done.then(ev => {
+		resetStream();
 		$("send").disabled = false;
 		$("stop").hidden = true;
 		const err = ev.error ? cleanErr(ev.error) : "";
@@ -150,13 +177,22 @@ function watchDone(done) {
 
 function wire(run) {
 	let reasoning = null, content = null;
-	run.onReasoning(ev => { reasoning = add("reasoning", ev.delta, "thinking"); content = null; });
-	run.onSystem(ev => {
-		if (/^upstream|^attempt \d/.test(ev.message)) add("system", cleanErr(ev.message));
+	resetStream = () => { reasoning = null; content = null; };
+	run.onReasoning(ev => {
+		if (!reasoning || !reasoning.parentNode) reasoning = add("reasoning", "", "thinking");
+		reasoning.textContent += ev.delta;
+		transcript.scrollTop = transcript.scrollHeight;
+		content = null;
 	});
-	run.onDisplay(ev => add("diff", ev.text, "diff preview"));
-	run.onToolStart(ev => add("tool", prettyCall(ev), ev.name + " — running"));
+	run.onSystem(ev => {
+		if (!/^finish_reason:|^unhandled delta keys:/.test(ev.message)) {
+			add("system", cleanErr(ev.message));
+		}
+	});
+	run.onDisplay(ev => { resetStream(); add("diff", ev.text, "diff preview"); });
+	run.onToolStart(ev => { resetStream(); add("tool", prettyCall(ev), ev.name + " — running"); });
 	run.onToolEnd(ev => {
+		resetStream();
 		const el = add("tool", ev.ok ? (ev.result || "") : ("error: " + ev.error),
 			ev.name + (ev.ok ? " — ok" : " — failed"));
 		// summarize long results, keep the full text reachable

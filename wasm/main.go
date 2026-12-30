@@ -1,3 +1,5 @@
+//go:build js && wasm
+
 // Command nemo-wasm is the nemo agent library compiled to WebAssembly
 // (GOOS=js GOARCH=wasm) for the browser: the same streaming tool-use loop
 // as the terminal client, with tools supplied from JavaScript at runtime.
@@ -8,9 +10,16 @@
 // fetch() API — so the wasm module talks to any OpenAI-compatible
 // endpoint directly from the page, subject to the endpoint's CORS policy.
 //
+// Note for Node.js hosts (such as smoke.mjs): net/http/roundtrip_js.go
+// decides jsFetchDisabled during net/http package initialization (before
+// main.init) by checking whether globalThis.process.argv0 starts with
+// "node". Browsers have no process.argv0; Node hosts must mask
+// globalThis.process.argv0 before calling go.run(instance) so net/http
+// stays on the fetch() path.
+//
 // Build (see build.sh):
 //
-//	GOOS=js GOARCH=wasm go build -o nemo.wasm .
+//	GOOS=js GOARCH=wasm go build -o nemo.wasm ./wasm
 //
 // and load wasm_exec.js + nemo.wasm next to index.html.
 //
@@ -38,6 +47,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -47,21 +59,78 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Outbound HTTP through the browser fetch() API.
+// Mid-stream cancellation for js/wasm fetch() responses.
 // ---------------------------------------------------------------------------
 //
-// net/http on js/wasm uses fetch() (roundtrip_js.go) unless it detects
-// Node.js (process.argv0 starting with "node"), where it switches to a
-// test-only fake network; that would silently break real HTTP under the
-// Node-based smoke test. Scrubbing process.argv0 keeps every runtime on
-// the fetch() path; Node 18+ ships fetch and AbortController globals, so
-// the browser code path runs there too. Browsers are unaffected (they
-// have no process object at all).
+// Go's net/http/roundtrip_js.go wires AbortController only until fetch()
+// returns response headers; once RoundTrip returns a streaming body
+// (streamReader), cancelling req.Context() does not cancel an in-flight
+// reader.read(). Wrapping http.DefaultTransport closes resp.Body (which
+// calls ReadableStreamDefaultReader.cancel()) on ctx.Done(), so clicking
+// Stop or superseding a turn cancels mid-SSE-stream promptly too.
 
 func init() {
-	if p := js.Global().Get("process"); p.Type() == js.TypeObject {
-		p.Set("argv0", "nemo-wasm")
+	if base := http.DefaultTransport; base != nil {
+		http.DefaultTransport = &cancellableTransport{base: base}
 	}
+}
+
+type cancellableTransport struct {
+	base http.RoundTripper
+}
+
+func (t *cancellableTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	ctx := req.Context()
+	if ctx.Done() == nil {
+		return resp, nil
+	}
+	body := &cancellableBody{
+		rc:   resp.Body,
+		ctx:  ctx,
+		done: make(chan struct{}),
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			body.closeUnderlying()
+		case <-body.done:
+		}
+	}()
+	resp.Body = body
+	return resp, nil
+}
+
+type cancellableBody struct {
+	rc        io.ReadCloser
+	ctx       context.Context
+	done      chan struct{}
+	doneOnce  sync.Once
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (b *cancellableBody) closeUnderlying() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.rc.Close()
+	})
+	return b.closeErr
+}
+
+func (b *cancellableBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if err != nil && b.ctx.Err() != nil {
+		return n, b.ctx.Err()
+	}
+	return n, err
+}
+
+func (b *cancellableBody) Close() error {
+	b.doneOnce.Do(func() { close(b.done) })
+	return b.closeUnderlying()
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +146,7 @@ var (
 	events   = map[string]js.Value{}
 )
 
-// emit forwards one event payload to its JS sink as JSON. Handlers run on
+// emitEvent forwards one event payload to its JS sink as JSON. Handlers run on
 // arbitrary goroutines (streaming callbacks, parallel tools); a JS-side
 // throw must not take the module down, so panics are recovered.
 func emitEvent(event string, payload any) {
@@ -98,7 +167,7 @@ func emitEvent(event string, payload any) {
 // setEvents(eventsObj) installs any subset of the sinks; see eventNames.
 func setEventsJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
-		obj := args[0]
+		obj := jsArg(args, 0)
 		if obj.Type() != js.TypeObject {
 			return fmt.Sprintf("setEvents: expected an object, got %s", obj.Type())
 		}
@@ -122,10 +191,11 @@ var (
 	jsTools []nemo.Tool
 )
 
-// registerTool(name, description, paramsJSON, mutating, fn) adds a tool
-// whose handler is the JS function fn. fn receives the call arguments as
-// a JSON string and returns the result as a string, a Promise resolving
-// to one, or an object {result: "..."} / {error: "..."}.
+// registerTool(name, description, paramsJSON, mutating, fn) adds or replaces
+// a tool whose handler is the JS function fn. fn receives the call arguments
+// as a JSON string and returns the result as a string, a Promise resolving
+// to one, an object {result: "..."} / {error: "..."}, or a JSON-serializable
+// object/array.
 func registerToolJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
 		name := jsString(args, 0)
@@ -134,7 +204,7 @@ func registerToolJS() js.Func {
 		mutating := jsArg(args, 3).Truthy()
 		fn := jsArg(args, 4)
 
-		if name == "" {
+		if strings.TrimSpace(name) == "" {
 			return "registerTool: name is required"
 		}
 		if fn.Type() != js.TypeFunction {
@@ -150,7 +220,7 @@ func registerToolJS() js.Func {
 
 		handler := js.ValueOf(fn) // own reference, independent of registry state
 		toolsMu.Lock()
-		jsTools = append(jsTools, nemo.Tool{
+		jsTools = upsertTool(jsTools, nemo.Tool{
 			Name:        name,
 			Description: desc,
 			Parameters:  params,
@@ -175,13 +245,8 @@ func unregisterToolJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
 		name := jsString(args, 0)
 		toolsMu.Lock()
-		defer toolsMu.Unlock()
-		for i, t := range jsTools {
-			if t.Name == name {
-				jsTools = append(jsTools[:i], jsTools[i+1:]...)
-				break
-			}
-		}
+		jsTools = removeTool(jsTools, name)
+		toolsMu.Unlock()
 		return nil
 	})
 }
@@ -204,64 +269,102 @@ func jsArg(args []js.Value, i int) js.Value {
 	return js.Undefined()
 }
 
+// optionalInt reads args[i] as an integer, -1 when absent, non-numeric, or
+// non-finite.
+func optionalInt(args []js.Value, i int) int {
+	v := jsArg(args, i)
+	if v.Type() != js.TypeNumber {
+		return -1
+	}
+	f := v.Float()
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return -1
+	}
+	return v.Int()
+}
+
 // callJS invokes a JS tool handler and waits — without spinning the event
-// loop — for a synchronous return value or a Promise to settle. The
-// blocked goroutine parks; the runtime stays alive because the promise
-// callbacks hold references into the wasm instance. Returns
-// context.Canceled promptly when the run is cancelled.
+// loop — for a synchronous return value or a Promise/thenable to settle.
+// Synchronous JS throws are surfaced as errors. For thenables, the JS
+// callback wrappers are released via sync.Once only when the Promise
+// actually settles (not on ctx.Done), preventing use-after-Release panics
+// if a cancelled Promise resolves or rejects later.
 func callJS(ctx context.Context, fn js.Value, argsJSON string) (string, error) {
+	// Invoke the JS handler synchronously, capturing any synchronous JS throw.
+	var (
+		ret     js.Value
+		callErr error
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				callErr = recoverError(r)
+			}
+		}()
+		ret = fn.Invoke(argsJSON)
+	}()
+	if callErr != nil {
+		return "", callErr
+	}
+
+	// Only allocate Promise callbacks when ret is actually a thenable.
+	isThenable := (ret.Type() == js.TypeObject || ret.Type() == js.TypeFunction) &&
+		ret.Get("then").Type() == js.TypeFunction
+	if !isThenable {
+		return parseJSOutcome(ret, false)
+	}
+
 	type outcome struct {
 		val string
 		err error
 	}
 	res := make(chan outcome, 1)
 
-	// settle maps one settled value to an outcome. Recovers panics from
-	// malformed shapes (Get panics on non-objects) instead of letting a
-	// misbehaving handler take the module down.
-	settle := func(v js.Value, isErr bool) {
-		defer func() {
-			if r := recover(); r != nil {
-				res <- outcome{err: fmt.Errorf("tool handler panicked: %v", r)}
-			}
-		}()
-		if isErr {
-			res <- outcome{err: errors.New(errMessage(v))}
-			return
-		}
-		if v.Type() == js.TypeObject || v.Type() == js.TypeFunction {
-			if e := v.Get("error"); e.Type() == js.TypeString {
-				res <- outcome{err: errors.New(e.String())}
-				return
-			}
-			if r := v.Get("result"); r.Type() == js.TypeString {
-				res <- outcome{val: r.String()}
-				return
-			}
-		}
-		res <- outcome{val: fmt.Sprintf("%v", v)} // String() of non-strings is "<type>" junk; JSON-shape objects above are the contract
+	var (
+		releaseOnce sync.Once
+		then, catch js.Func
+	)
+	release := func() {
+		releaseOnce.Do(func() {
+			then.Release()
+			catch.Release()
+		})
 	}
 
-	then := js.FuncOf(func(this js.Value, a []js.Value) any {
-		settle(a[0], false)
+	then = js.FuncOf(func(this js.Value, a []js.Value) any {
+		release()
+		val, err := parseJSOutcome(jsArg(a, 0), false)
+		select {
+		case res <- outcome{val: val, err: err}:
+		default:
+		}
 		return nil
 	})
-	catch := js.FuncOf(func(this js.Value, a []js.Value) any {
-		settle(a[0], true)
+	catch = js.FuncOf(func(this js.Value, a []js.Value) any {
+		release()
+		val, err := parseJSOutcome(jsArg(a, 0), true)
+		select {
+		case res <- outcome{val: val, err: err}:
+		default:
+		}
 		return nil
 	})
-	defer then.Release()
-	defer catch.Release()
 
-	ret := func() (v js.Value) {
-		defer func() { _ = recover() }()
-		return fn.Invoke(argsJSON)
+	// Attach via two-argument then(onFulfilled, onRejected) so both native
+	// Promises and custom thenables settle cleanly without an unhandled
+	// rejection. Release immediately if attaching throws synchronously.
+	var attachErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				release()
+				attachErr = recoverError(r)
+			}
+		}()
+		ret.Call("then", then, catch)
 	}()
-
-	if ret.InstanceOf(js.Global().Get("Promise")) {
-		ret.Call("then", then).Call("catch", catch)
-	} else {
-		settle(ret, false)
+	if attachErr != nil {
+		return "", attachErr
 	}
 
 	select {
@@ -272,76 +375,122 @@ func callJS(ctx context.Context, fn js.Value, argsJSON string) (string, error) {
 	}
 }
 
-// errMessage extracts a readable message from a rejected value: Error
-// objects (.message), strings, anything else via String().
+// parseJSOutcome converts a JS return value or rejection into (val, err).
+// Panics from hostile getters are recovered into errors.
+func parseJSOutcome(v js.Value, isErr bool) (val string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			val = ""
+			err = fmt.Errorf("tool handler panicked: %v", r)
+		}
+	}()
+	if isErr {
+		return "", errors.New(errMessage(v))
+	}
+	if v.Type() == js.TypeObject || v.Type() == js.TypeFunction {
+		if e := v.Get("error"); e.Type() == js.TypeString {
+			return "", errors.New(e.String())
+		} else if !e.IsUndefined() && !e.IsNull() {
+			return "", errors.New(errMessage(e))
+		}
+		if r := v.Get("result"); r.Type() == js.TypeString {
+			return r.String(), nil
+		} else if !r.IsUndefined() {
+			return jsValueToString(r), nil
+		}
+	}
+	return jsValueToString(v), nil
+}
+
+// jsValueToString formats a JS value for tool output: strings verbatim,
+// plain objects/arrays as JSON, and primitives via JS String(v) (avoiding
+// Go's "<number: ...>" / "<object>" formatting).
+func jsValueToString(v js.Value) string {
+	switch v.Type() {
+	case js.TypeString:
+		return v.String()
+	case js.TypeObject:
+		if s := jsJSONStringify(v); s != "" {
+			return s
+		}
+		return js.Global().Call("String", v).String()
+	default:
+		return js.Global().Call("String", v).String()
+	}
+}
+
+// jsJSONStringify calls JSON.stringify(v), returning "" if serialization
+// fails or produces undefined.
+func jsJSONStringify(v js.Value) (out string) {
+	defer func() { _ = recover() }()
+	s := js.Global().Get("JSON").Call("stringify", v)
+	if s.Type() == js.TypeString {
+		return s.String()
+	}
+	return ""
+}
+
+// recoverError converts a recovered panic value (including js.Error) into an error.
+func recoverError(r any) error {
+	if je, ok := r.(js.Error); ok {
+		return errors.New(errMessage(je.Value))
+	}
+	if e, ok := r.(error); ok {
+		return e
+	}
+	return fmt.Errorf("%v", r)
+}
+
+// errMessage extracts a readable message from a rejected/thrown JS value:
+// Error objects (.message), strings, or String(v) otherwise.
 func errMessage(v js.Value) string {
 	if v.Type() == js.TypeObject || v.Type() == js.TypeFunction {
 		if m := v.Get("message"); m.Type() == js.TypeString {
 			return m.String()
 		}
 	}
-	return v.String()
+	if v.Type() == js.TypeString {
+		return v.String()
+	}
+	return js.Global().Call("String", v).String()
 }
 
 // ---------------------------------------------------------------------------
 // Runs: config + prompt in, events out.
 // ---------------------------------------------------------------------------
 
-// runConfig mirrors nemo.Agent's knobs plus run shaping. Both key
-// schemas are accepted: `endpoint` (a full chat-completions URL) and the
-// TUI's `base_url` (an API root like "https://api.openai.com/v1"), so a
-// config that works in the terminal client works here unchanged.
-type runConfig struct {
-	Endpoint      string                `json:"endpoint"`
-	BaseURL       string                `json:"base_url"`
-	APIKey        string                `json:"api_key"`
-	Model         string                `json:"model"`
-	Temperature   *float64              `json:"temperature"`
-	MaxTokens     int                   `json:"max_tokens"`
-	ContextWindow int                   `json:"context_window"`
-	Compaction    nemo.CompactionConfig `json:"compaction"`
-	SystemPrompt  string                `json:"system_prompt"`
-	MaxIter       int                   `json:"max_tool_iterations"`
-	Tools         json.RawMessage       `json:"tools"` // "" = all JS-registered tools; otherwise a JSON array of names
-	Extra         map[string]any        `json:"extra"` // other request-body keys, merged verbatim
-}
-
-// normalize folds base_url into endpoint, appending /chat/completions
-// when the base is an API root rather than the full URL. Without an
-// endpoint at all, Go's http client would POST to the page's own origin
-// — a static server answering 501 — so an empty value fails fast with a
-// message naming the field instead. extra reaching into a key nemo itself
-// sets is likewise rejected here, before a request is made.
-func (c *runConfig) normalize() error {
-	if err := nemo.ValidateExtra(&nemo.Agent{Extra: c.Extra}); err != nil {
-		return err
-	}
-	if c.Endpoint == "" {
-		c.Endpoint = c.BaseURL
-	}
-	c.Endpoint = strings.TrimRight(c.Endpoint, "/")
-	switch {
-	case c.Endpoint == "":
-		return errors.New(`config needs "endpoint" (chat-completions URL) or "base_url" (API root, e.g. https://api.openai.com/v1)`)
-	case strings.HasSuffix(c.Endpoint, "/chat/completions"):
-		// already the full URL
-	case strings.HasSuffix(c.Endpoint, "/completions"):
-		// base like .../v1/completions — leave as-is, provider-specific
-	default:
-		c.Endpoint += "/chat/completions"
-	}
-	return nil
-}
-
-// run is one conversation: a session plus its cancellation. gen counts
-// the turns started on it: a turn retires itself from emitting when the
-// id advances (send() while busy supersedes the in-flight exchange), so
-// a slow retiring turn cannot bleed events into the new one.
+// run is one conversation: a session plus its cancellation and turn lifecycle.
+// session is exclusively accessed by the currently executing turn goroutine
+// (each superseding turn waits on prevDone before touching session).
+// messagesJSON and usageSnap mirror the latest completed session state under
+// mu so sessionMessages() and usage() never race with an active turn and never
+// block on outbound HTTP calls.
 type run struct {
-	mu      sync.Mutex
-	session *nemo.Session
-	cancel  context.CancelFunc
-	gen     int // turn generation owning event emission
+	mu           sync.Mutex
+	session      *nemo.Session
+	cancel       context.CancelFunc
+	done         chan struct{} // closed when the current turn goroutine exits
+	gen          int           // turn generation owning event emission
+	messagesJSON string
+	usageSnap    nemo.Usage
+}
+
+func (r *run) snapshotSession() {
+	b, err := json.Marshal(r.session.Messages)
+	u := r.session.Usage
+	r.mu.Lock()
+	if err == nil {
+		r.messagesJSON = string(b)
+	}
+	r.usageSnap = u
+	r.mu.Unlock()
+}
+
+func (r *run) usageString() string {
+	r.mu.Lock()
+	u := r.usageSnap
+	r.mu.Unlock()
+	return u.String()
 }
 
 var (
@@ -352,84 +501,41 @@ var (
 
 // resolveTools picks the run's tool set: all JS-registered tools by
 // default, or the named subset when config.tools is an array of names.
-// Unknown names are dropped; the agent reports "unknown tool" if the
-// model calls one anyway.
 func resolveTools(cfgTools json.RawMessage) []nemo.Tool {
 	toolsMu.RLock()
 	defer toolsMu.RUnlock()
-
-	if len(cfgTools) > 0 {
-		var names []string
-		if err := json.Unmarshal(cfgTools, &names); err == nil {
-			want := make(map[string]bool, len(names))
-			for _, n := range names {
-				want[n] = true
-			}
-			var out []nemo.Tool
-			for _, t := range jsTools {
-				if want[t.Name] {
-					out = append(out, t)
-				}
-			}
-			return out
-		}
-	}
-	return append([]nemo.Tool(nil), jsTools...)
+	return filterTools(jsTools, cfgTools)
 }
 
 // newRun registers a run and starts its goroutine.
 func newRun(cfg runConfig, tools []nemo.Tool, prompt string) int {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r := &run{
+		session:      nemo.NewSession(),
+		cancel:       cancel,
+		done:         done,
+		messagesJSON: "[]",
+	}
+
 	runMu.Lock()
 	runCtr++
 	id := runCtr
-	ctx, cancel := context.WithCancel(context.Background())
-	runMap[id] = &run{cancel: cancel, session: nemo.NewSession()}
-	r := runMap[id]
+	runMap[id] = r
 	runMu.Unlock()
 
-	go driveRun(id, ctx, r, cfg, tools, prompt)
+	go driveRun(id, ctx, nil, done, 0, r, cfg, tools, prompt)
 	return id
 }
 
 // driveRun executes one exchange, forwarding every callback across the
 // bridge as a JSON event and finishing with a done event. All events
 // carry the run id so a UI can multiplex several runs. Emission stops
-// the moment the run's generation advances (a send() on the same id
-// superseded this turn), so a slow retiring turn emits nothing that
-// would collide with the successor's events.
-func driveRun(id int, ctx context.Context, r *run, cfg runConfig, tools []nemo.Tool, prompt string) {
-	// genSnapshot is this turn's generation, captured before the loop.
-	r.mu.Lock()
-	genSnapshot := r.gen
-	r.mu.Unlock()
-
-	// A panic must not kill the module; report it as this turn's done
-	// event — unless the turn was already superseded, in which case
-	// emitting would collide with the successor.
-	defer func() {
-		if rec := recover(); rec != nil {
-			r.mu.Lock()
-			alive := r.gen == genSnapshot
-			r.mu.Unlock()
-			if alive {
-				emitEvent("done", map[string]any{"run": id, "error": fmt.Sprintf("panic: %v", rec)})
-			}
-		}
-	}()
-
-	ag := &nemo.Agent{
-		Endpoint:          cfg.Endpoint,
-		APIKey:            cfg.APIKey,
-		Model:             cfg.Model,
-		Extra:             cfg.Extra,
-		Temperature:       cfg.Temperature,
-		MaxTokens:         cfg.MaxTokens,
-		MaxToolIterations: cfg.MaxIter,
-		ContextWindow:     cfg.ContextWindow,
-		Compaction:        cfg.Compaction,
-		SystemPrompt:      nemo.ResolveSystemPrompt(cfg.SystemPrompt),
-		Tools:             tools,
-	}
+// the moment the run's generation advances (a send()/compact() on the
+// same id superseded this turn), so a slow retiring turn emits nothing
+// that would collide with the successor's events.
+func driveRun(id int, ctx context.Context, prevDone <-chan struct{}, done chan struct{}, genSnapshot int, r *run, cfg runConfig, tools []nemo.Tool, prompt string) {
+	defer close(done)
 
 	// alive reports whether this turn still owns the run's events.
 	alive := func() bool {
@@ -445,6 +551,44 @@ func driveRun(id int, ctx context.Context, r *run, cfg runConfig, tools []nemo.T
 		}
 		payload["run"] = id
 		emitEvent(event, payload)
+	}
+
+	// Wait for any superseded predecessor to finish before touching r.session.
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+			if ctx.Err() != nil {
+				emit("done", map[string]any{"error": errString(ctx.Err()), "usage": r.usageString()})
+				return
+			}
+		case <-ctx.Done():
+			emit("done", map[string]any{"error": errString(ctx.Err()), "usage": r.usageString()})
+			<-prevDone // ensure predecessor releases r.session before our done closes
+			return
+		}
+	}
+
+	// A panic must not kill the module; snapshot session state and report it
+	// as this turn's done event — unless already superseded.
+	defer func() {
+		r.snapshotSession()
+		if rec := recover(); rec != nil {
+			emit("done", map[string]any{"error": fmt.Sprintf("panic: %v", rec)})
+		}
+	}()
+
+	ag := &nemo.Agent{
+		Endpoint:          cfg.Endpoint,
+		APIKey:            cfg.APIKey,
+		Model:             cfg.Model,
+		Extra:             cfg.Extra,
+		Temperature:       cfg.Temperature,
+		MaxTokens:         cfg.MaxTokens,
+		MaxToolIterations: cfg.MaxIter,
+		ContextWindow:     cfg.ContextWindow,
+		Compaction:        cfg.Compaction,
+		SystemPrompt:      nemo.ResolveSystemPrompt(cfg.SystemPrompt),
+		Tools:             tools,
 	}
 
 	// Diff previews from write/edit ride along as display events.
@@ -469,30 +613,19 @@ func driveRun(id int, ctx context.Context, r *run, cfg runConfig, tools []nemo.T
 		},
 	)
 
-	emit("done", map[string]any{"error": errString(err), "usage": r.session.Usage.String()})
-}
-
-// orObject passes s through as JSON, falling back to "{}" when empty or
-// malformed, so an event's args field always decodes.
-func orObject(s string) string {
-	if s == "" {
-		return "{}"
-	}
-	if !json.Valid([]byte(s)) {
-		b, _ := json.Marshal(s)
-		return string(b)
-	}
-	return s
+	r.snapshotSession()
+	emit("done", map[string]any{"error": errString(err), "usage": r.usageString()})
 }
 
 // send(runID, configJSON, message) continues a conversation on its
 // existing session. A still-running exchange is superseded: its context
 // is cancelled and its events stop (generation advanced), and the new
-// turn owns the session from here on. Unknown ids fail with a done event.
+// turn waits for it to unwind before owning the session. Unknown ids or
+// bad configs fail with a done event.
 func sendJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
+		id := optionalInt(args, 0)
 		cfgJSON, message := jsString(args, 1), jsString(args, 2)
-		id := jsArg(args, 0).Int()
 
 		var cfg runConfig
 		if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
@@ -506,20 +639,27 @@ func sendJS() js.Func {
 
 		runMu.Lock()
 		r, ok := runMap[id]
+		runMu.Unlock()
 		if !ok {
-			runMu.Unlock()
 			emitEvent("done", map[string]any{"run": id, "error": fmt.Sprintf("no such run: %d", id)})
 			return -1
 		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
 		r.mu.Lock()
 		r.gen++ // supersede the in-flight turn, if any
-		r.cancel()
-		r.mu.Unlock()
-		ctx, cancel := context.WithCancel(context.Background())
+		gen := r.gen
+		prevCancel := r.cancel
+		prevDone := r.done
 		r.cancel = cancel
-		runMu.Unlock()
+		r.done = done
+		r.mu.Unlock()
 
-		go driveRun(id, ctx, r, cfg, resolveTools(cfg.Tools), message)
+		if prevCancel != nil {
+			prevCancel()
+		}
+		go driveRun(id, ctx, prevDone, done, gen, r, cfg, resolveTools(cfg.Tools), message)
 		return id
 	})
 }
@@ -527,33 +667,8 @@ func sendJS() js.Func {
 // driveCompact compacts an existing session asynchronously, forwarding system
 // notices and finishing with a done event (same generation/supersede rules as
 // driveRun).
-func driveCompact(id int, ctx context.Context, r *run, cfg runConfig, instructions string) {
-	r.mu.Lock()
-	genSnapshot := r.gen
-	r.mu.Unlock()
-
-	defer func() {
-		if rec := recover(); rec != nil {
-			r.mu.Lock()
-			alive := r.gen == genSnapshot
-			r.mu.Unlock()
-			if alive {
-				emitEvent("done", map[string]any{"run": id, "error": fmt.Sprintf("panic: %v", rec)})
-			}
-		}
-	}()
-
-	ag := &nemo.Agent{
-		Endpoint:      cfg.Endpoint,
-		APIKey:        cfg.APIKey,
-		Model:         cfg.Model,
-		Extra:         cfg.Extra,
-		Temperature:   cfg.Temperature,
-		MaxTokens:     cfg.MaxTokens,
-		ContextWindow: cfg.ContextWindow,
-		Compaction:    cfg.Compaction,
-		SystemPrompt:  nemo.ResolveSystemPrompt(cfg.SystemPrompt),
-	}
+func driveCompact(id int, ctx context.Context, prevDone <-chan struct{}, done chan struct{}, genSnapshot int, r *run, cfg runConfig, instructions string) {
+	defer close(done)
 
 	alive := func() bool {
 		r.mu.Lock()
@@ -569,6 +684,39 @@ func driveCompact(id int, ctx context.Context, r *run, cfg runConfig, instructio
 		emitEvent(event, payload)
 	}
 
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+			if ctx.Err() != nil {
+				emit("done", map[string]any{"error": errString(ctx.Err()), "usage": r.usageString()})
+				return
+			}
+		case <-ctx.Done():
+			emit("done", map[string]any{"error": errString(ctx.Err()), "usage": r.usageString()})
+			<-prevDone
+			return
+		}
+	}
+
+	defer func() {
+		r.snapshotSession()
+		if rec := recover(); rec != nil {
+			emit("done", map[string]any{"error": fmt.Sprintf("panic: %v", rec)})
+		}
+	}()
+
+	ag := &nemo.Agent{
+		Endpoint:      cfg.Endpoint,
+		APIKey:        cfg.APIKey,
+		Model:         cfg.Model,
+		Extra:         cfg.Extra,
+		Temperature:   cfg.Temperature,
+		MaxTokens:     cfg.MaxTokens,
+		ContextWindow: cfg.ContextWindow,
+		Compaction:    cfg.Compaction,
+		SystemPrompt:  nemo.ResolveSystemPrompt(cfg.SystemPrompt),
+	}
+
 	res, err := ag.Compact(ctx, r.session, instructions, func(s string) {
 		emit("system", map[string]any{"message": s})
 	})
@@ -576,9 +724,10 @@ func driveCompact(id int, ctx context.Context, r *run, cfg runConfig, instructio
 	if err == nil && skipped {
 		emit("system", map[string]any{"message": "nothing to compact"})
 	}
+	r.snapshotSession()
 	emit("done", map[string]any{
 		"error":   errString(err),
-		"usage":   r.session.Usage.String(),
+		"usage":   r.usageString(),
 		"skipped": skipped,
 	})
 }
@@ -588,7 +737,7 @@ func driveCompact(id int, ctx context.Context, r *run, cfg runConfig, instructio
 // send() does. Unknown ids or invalid configs fail with a done event.
 func compactJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
-		id := optionalInt(args)
+		id := optionalInt(args, 0)
 		cfgJSON, instructions := jsString(args, 1), jsString(args, 2)
 
 		var cfg runConfig
@@ -603,20 +752,27 @@ func compactJS() js.Func {
 
 		runMu.Lock()
 		r, ok := runMap[id]
+		runMu.Unlock()
 		if !ok {
-			runMu.Unlock()
 			emitEvent("done", map[string]any{"run": id, "error": fmt.Sprintf("no such run: %d", id)})
 			return -1
 		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
 		r.mu.Lock()
 		r.gen++
-		r.cancel()
-		r.mu.Unlock()
-		ctx, cancel := context.WithCancel(context.Background())
+		gen := r.gen
+		prevCancel := r.cancel
+		prevDone := r.done
 		r.cancel = cancel
-		runMu.Unlock()
+		r.done = done
+		r.mu.Unlock()
 
-		go driveCompact(id, ctx, r, cfg, instructions)
+		if prevCancel != nil {
+			prevCancel()
+		}
+		go driveCompact(id, ctx, prevDone, done, gen, r, cfg, instructions)
 		return id
 	})
 }
@@ -651,46 +807,52 @@ func turn(cfgJSON, prompt string) int {
 // with a done event carrying the cancellation error.
 func cancelRunJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
-		if id := optionalInt(args); id >= 0 {
+		if id := optionalInt(args, 0); id >= 0 {
 			runMu.Lock()
 			r, ok := runMap[id]
 			runMu.Unlock()
 			if ok {
-				r.cancel()
+				r.mu.Lock()
+				cancel := r.cancel
+				r.mu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
 			}
 		}
 		return nil
 	})
 }
 
-// sessionMessages(id) returns the run's history as a JSON string, "" when
-// the id is unknown.
+// sessionMessages(id) returns the run's latest snapshotted history as a JSON
+// string, "" when the id is unknown.
 func sessionMessagesJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
 		runMu.Lock()
-		r, ok := runMap[optionalInt(args)]
+		r, ok := runMap[optionalInt(args, 0)]
 		runMu.Unlock()
 		if !ok {
 			return ""
 		}
-		b, err := json.Marshal(r.session.Messages)
-		if err != nil {
-			return err.Error()
-		}
-		return string(b)
+		r.mu.Lock()
+		msgJSON := r.messagesJSON
+		r.mu.Unlock()
+		return msgJSON
 	})
 }
 
-// usage(id) returns the run's cumulative token/cost usage as JSON.
+// usage(id) returns the run's latest snapshotted cumulative token/cost usage as JSON.
 func usageJS() js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
 		runMu.Lock()
-		r, ok := runMap[optionalInt(args)]
+		r, ok := runMap[optionalInt(args, 0)]
 		runMu.Unlock()
 		if !ok {
 			return ""
 		}
-		u := r.session.Usage
+		r.mu.Lock()
+		u := r.usageSnap
+		r.mu.Unlock()
 		b, err := json.Marshal(map[string]any{
 			"prompt_tokens":     u.PromptTokens,
 			"completion_tokens": u.CompletionTokens,
@@ -703,22 +865,6 @@ func usageJS() js.Func {
 		}
 		return string(b)
 	})
-}
-
-// optionalInt reads args[0] as a number, -1 when absent.
-func optionalInt(args []js.Value) int {
-	if len(args) == 0 || args[0].Type() != js.TypeNumber {
-		return -1
-	}
-	return args[0].Int()
-}
-
-// errString renders nil as "" so done events carry a clean field.
-func errString(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
 }
 
 // main installs the nemo API on globalThis.nemo and keeps the instance
