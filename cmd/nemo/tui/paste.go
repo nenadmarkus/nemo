@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
+	"nemo/cmd/nemo/internal/pastemarker"
 	"nemo/terminal"
 )
 
@@ -137,18 +137,14 @@ func (p *pasteStore) prepare(id int) (string, error) {
 	if err := os.WriteFile(path, []byte(e.text), 0o600); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("[pasted text saved to %s (%d lines, %d bytes); read it with the read tool]",
-		path, lineCount(e.text), len(e.text)), nil
+	return pastemarker.Format(path, lineCount(e.text), len(e.text)), nil
 }
-
-// pastedMarkerRE matches the file marker written into history.
-var pastedMarkerRE = regexp.MustCompile(`\[pasted text saved to (.+?) \((\d+) lines, (\d+) bytes\); read it with the read tool\]`)
 
 // annotateHistory marks recalled file markers whose temp file is gone so the
 // model understands there is nothing left to read.
 func annotateHistory(text string) string {
-	return pastedMarkerRE.ReplaceAllStringFunc(text, func(m string) string {
-		sm := pastedMarkerRE.FindStringSubmatch(m)
+	return pastemarker.Pattern.ReplaceAllStringFunc(text, func(m string) string {
+		sm := pastemarker.Pattern.FindStringSubmatch(m)
 		if _, err := os.Stat(sm[1]); err == nil {
 			return m
 		}

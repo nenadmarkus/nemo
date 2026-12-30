@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,25 +39,32 @@ type Runner interface {
 // BrokerOptions allows tests to override operational timeouts or limits.
 // Zero values use the protocol defaults.
 type BrokerOptions struct {
-	TurnDeadline    time.Duration
-	MaxStreams      int
-	MaxTurnBytes    int
-	MaxTurnItems    int
-	MaxViewTurns    int
-	MaxViewBytes    int
-	MaxReplayBytes  int
-	MaxReplayEvents int
-	MaxClientBytes  int
-	MaxClientEvents int
+	TurnDeadline               time.Duration
+	MaxStreams                 int
+	MaxTurnBytes               int
+	MaxTurnItems               int
+	MaxViewTurns               int
+	MaxViewBytes               int
+	MaxReplayBytes             int
+	MaxReplayEvents            int
+	MaxClientBytes             int
+	MaxClientEvents            int
+	MaxAttachmentBytes         int
+	MaxPendingAttachments      int
+	MaxPendingAttachmentBytes  int
+	MaxRetainedAttachmentBytes int
+	MaxTurnAttachments         int
+	AttachmentTTL              time.Duration
 }
 
 // Broker owns the single-session turn lifecycle, bounded view, replay buffer
 // and SSE subscriptions via one actor goroutine. Only the active turn
 // goroutine touches the underlying nemo.Session.
 type Broker struct {
-	runner  Runner
-	session *nemo.Session
-	epoch   string
+	runner      Runner
+	session     *nemo.Session
+	epoch       string
+	attachments *attachmentStore
 
 	turnDeadline    time.Duration
 	maxStreams      int
@@ -133,9 +141,17 @@ func NewBroker(runner Runner, opts BrokerOptions) (*Broker, error) {
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	b := &Broker{
-		runner:          runner,
-		session:         nemo.NewSession(),
-		epoch:           hex.EncodeToString(epochBytes[:]),
+		runner:  runner,
+		session: nemo.NewSession(),
+		epoch:   hex.EncodeToString(epochBytes[:]),
+		attachments: newAttachmentStore(
+			orDefaultInt(opts.MaxAttachmentBytes, MaxAttachmentBytes),
+			orDefaultInt(opts.MaxPendingAttachments, MaxPendingAttachments),
+			orDefaultInt(opts.MaxPendingAttachmentBytes, MaxPendingAttachmentBytes),
+			orDefaultInt(opts.MaxRetainedAttachmentBytes, MaxRetainedAttachmentBytes),
+			orDefaultInt(opts.MaxTurnAttachments, MaxTurnAttachments),
+			orDefaultDuration(opts.AttachmentTTL, DefaultAttachmentTTL),
+		),
 		turnDeadline:    orDefaultDuration(opts.TurnDeadline, DefaultTurnDeadline),
 		maxStreams:      orDefaultInt(opts.MaxStreams, MaxStreams),
 		maxTurnBytes:    orDefaultInt(opts.MaxTurnBytes, MaxTurnBytes),
@@ -176,10 +192,21 @@ func (b *Broker) Epoch() string { return b.epoch }
 
 func (b *Broker) loop() {
 	defer close(b.actorDone)
+	sweepEvery := b.attachments.ttl / 2
+	if sweepEvery < 50*time.Millisecond {
+		sweepEvery = 50 * time.Millisecond
+	}
+	if sweepEvery > time.Minute {
+		sweepEvery = time.Minute
+	}
+	ticker := time.NewTicker(sweepEvery)
+	defer ticker.Stop()
 	for {
 		select {
 		case fn := <-b.inbox:
 			fn()
+		case <-ticker.C:
+			b.attachments.sweepExpired()
 		case <-b.sendDone:
 			return
 		}
@@ -219,10 +246,40 @@ func (b *Broker) enqueueCallback(fn func()) {
 	}
 }
 
+// MaxAttachmentBytes returns the configured per-attachment byte limit.
+func (b *Broker) MaxAttachmentBytes() int { return b.attachments.maxBytes }
+
+// CreateAttachment persists a pending UTF-8 text attachment for later use in a
+// turn. Unused attachments expire automatically after AttachmentTTL or when
+// deleted via DeleteAttachment.
+func (b *Broker) CreateAttachment(data []byte) (AttachmentMeta, error) {
+	return b.attachments.create(data)
+}
+
+// CreateAttachmentFromReader streams a pending UTF-8 text attachment from r
+// directly to disk while enforcing per-attachment and pending-storage limits.
+func (b *Broker) CreateAttachmentFromReader(ctx context.Context, r io.Reader, contentLength int64) (AttachmentMeta, error) {
+	return b.attachments.createFromReader(ctx, r, contentLength)
+}
+
+// DeleteAttachment removes a pending (unconsumed) attachment and its temp file.
+func (b *Broker) DeleteAttachment(id string) error {
+	return b.attachments.delete(id)
+}
+
 // StartTurn validates prompt and starts a turn if idle.
 func (b *Broker) StartTurn(ctx context.Context, prompt string) (string, error) {
-	if strings.TrimSpace(prompt) == "" {
+	return b.StartTurnWithAttachments(ctx, prompt, nil)
+}
+
+// StartTurnWithAttachments validates prompt and pending attachment IDs,
+// atomically consumes those attachments, and starts a turn if idle.
+func (b *Broker) StartTurnWithAttachments(ctx context.Context, prompt string, attachmentIDs []string) (string, error) {
+	if strings.TrimSpace(prompt) == "" && len(attachmentIDs) == 0 {
 		return "", ErrEmptyPrompt
+	}
+	if len(attachmentIDs) > b.attachments.maxPerTurn {
+		return "", ErrTooManyAttachments
 	}
 	var (
 		turnID string
@@ -237,7 +294,13 @@ func (b *Broker) StartTurn(ctx context.Context, prompt string) (string, error) {
 			err = ErrBusy
 			return
 		}
-		turnID = b.startTurnLocked(prompt)
+		consumed, cErr := b.attachments.consume(attachmentIDs)
+		if cErr != nil {
+			err = cErr
+			return
+		}
+		fullPrompt := formatPromptWithAttachments(prompt, consumed)
+		turnID = b.startTurnLocked(fullPrompt)
 	}); callErr != nil {
 		return "", callErr
 	}
@@ -351,6 +414,7 @@ func (b *Broker) Shutdown(grace, flush time.Duration) {
 		})
 		close(b.sendDone)
 		<-b.actorDone
+		b.attachments.close()
 	})
 }
 

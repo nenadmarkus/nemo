@@ -120,6 +120,8 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /events", s.handleEvents)
 	apiMux.HandleFunc("POST /message", s.handleMessage)
 	apiMux.HandleFunc("POST /cancel", s.handleCancel)
+	apiMux.HandleFunc("POST /attachments", s.handleUploadAttachment)
+	apiMux.HandleFunc("DELETE /attachments/{id}", s.handleDeleteAttachment)
 
 	cop := http.NewCrossOriginProtection()
 	cop.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,20 +132,26 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /events", apiHandler)
 	mux.Handle("POST /message", apiHandler)
 	mux.Handle("POST /cancel", apiHandler)
+	mux.Handle("POST /attachments", apiHandler)
+	mux.Handle("DELETE /attachments/{id}", apiHandler)
 
 	// Exact route table wrapper ensures unknown paths return JSON 404 and wrong
 	// methods return JSON 405 with Allow, never ServeMux's default text/plain.
 	allowedMethods := map[string]string{
-		"/":        http.MethodGet,
-		"/app.css": http.MethodGet,
-		"/app.js":  http.MethodGet,
-		"/events":  http.MethodGet,
-		"/message": http.MethodPost,
-		"/cancel":  http.MethodPost,
+		"/":            http.MethodGet,
+		"/app.css":     http.MethodGet,
+		"/app.js":      http.MethodGet,
+		"/events":      http.MethodGet,
+		"/message":     http.MethodPost,
+		"/cancel":      http.MethodPost,
+		"/attachments": http.MethodPost,
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want, ok := allowedMethods[r.URL.Path]
+		if !ok && isAttachmentItemPath(r.URL.Path) {
+			want, ok = http.MethodDelete, true
+		}
 		if !ok {
 			writeJSONError(w, http.StatusNotFound, "not found")
 			return
@@ -155,6 +163,11 @@ func (s *Server) buildHandler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func isAttachmentItemPath(p string) bool {
+	rest, ok := strings.CutPrefix(p, "/attachments/")
+	return ok && rest != "" && !strings.Contains(rest, "/")
 }
 
 func setAPISecurityHeaders(w http.ResponseWriter) {
@@ -239,18 +252,72 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) (int, strin
 	return 0, ""
 }
 
+func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	ct := r.Header.Get("Content-Type")
+	mediaType, params, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType != "text/plain" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain")
+		return
+	}
+	if cs := strings.TrimSpace(params["charset"]); cs != "" && !strings.EqualFold(cs, "utf-8") && !strings.EqualFold(cs, "utf8") {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "charset must be utf-8")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, int64(s.broker.MaxAttachmentBytes()))
+	meta, err := s.broker.CreateAttachmentFromReader(r.Context(), r.Body, r.ContentLength)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrEmptyAttachment), errors.Is(err, ErrInvalidAttachment):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, ErrAttachmentTooLarge):
+			writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
+		case errors.Is(err, ErrAttachmentLimit):
+			w.Header().Set("Retry-After", "60")
+			writeJSONError(w, http.StatusTooManyRequests, err.Error())
+		case errors.Is(err, ErrShuttingDown):
+			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			writeJSONError(w, http.StatusRequestTimeout, "attachment upload aborted")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "failed to store attachment")
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, meta)
+}
+
+func (s *Server) handleDeleteAttachment(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.broker.DeleteAttachment(id); err != nil {
+		switch {
+		case errors.Is(err, ErrAttachmentNotFound):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, ErrShuttingDown):
+			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "failed to delete attachment")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": id})
+}
+
 func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Prompt string `json:"prompt"`
+		Prompt      string   `json:"prompt"`
+		Attachments []string `json:"attachments,omitempty"`
 	}
 	if status, msg := decodeJSONBody(w, r, &req); status != 0 {
 		writeJSONError(w, status, msg)
 		return
 	}
-	turnID, err := s.broker.StartTurn(r.Context(), req.Prompt)
+	turnID, err := s.broker.StartTurnWithAttachments(r.Context(), req.Prompt, req.Attachments)
 	if err != nil {
 		switch {
-		case errors.Is(err, ErrEmptyPrompt):
+		case errors.Is(err, ErrEmptyPrompt),
+			errors.Is(err, ErrAttachmentNotFound),
+			errors.Is(err, ErrTooManyAttachments),
+			errors.Is(err, ErrDuplicateAttachment):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, ErrBusy):
 			writeJSONError(w, http.StatusConflict, err.Error())

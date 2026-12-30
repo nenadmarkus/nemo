@@ -39,6 +39,14 @@ const (
 
 	MaxRequestBodyBytes = 1 << 20
 
+	// Uploaded text attachment budgets.
+	MaxAttachmentBytes         = 16 << 20
+	MaxPendingAttachments      = 32
+	MaxPendingAttachmentBytes  = 64 << 20
+	MaxRetainedAttachmentBytes = 128 << 20
+	MaxTurnAttachments         = 16
+	DefaultAttachmentTTL       = 30 * time.Minute
+
 	// Markers (fixed strings counted inside caps/reserves).
 	TruncationMarker    = " [truncated]"
 	OmittedDetailMarker = "[omitted: turn limit reached]"

@@ -216,9 +216,10 @@ docker run --rm --read-only --tmpfs /tmp:rw,exec,nosuid --cap-drop=ALL \
 ## Remote control
 
 `-serve host:port` starts a headless single-session HTTP/SSE server with an
-embedded text-only status page (`/`), SSE event stream (`/events`), and JSON
-commands (`POST /message`, `POST /cancel`). It cannot be combined with `-task`,
-`-output` or `-plain`.
+embedded text-only status page (`/`), SSE event stream (`/events`), JSON
+commands (`POST /message`, `POST /cancel`), and text attachment uploads
+(`POST /attachments`, `DELETE /attachments/{id}`). It cannot be combined with
+`-task`, `-output` or `-plain`.
 
 ```
 nemo -config ~/.nemo/config.json -serve 127.0.0.1:8787
@@ -293,6 +294,12 @@ rebinding can reach `127.0.0.1`.
   the container (`-serve 0.0.0.0:8787`) and publish only to host loopback
   (`-p 127.0.0.1:8787:8787`), keeping the default bearer token enabled unless
   the ingress enforces its own auth.
-- **Fixed v0 limits**: 60-minute turn deadline; 1 MiB request body cap; bounded
-  view (200 turns / 2 MiB; 1 MiB / 1024 items per turn); 4 MiB / 2048-event
-  replay and per-client buffers; at most 16 concurrent SSE streams.
+- **Fixed v0 limits**: 60-minute turn deadline; 1 MiB JSON request body cap;
+  text attachments up to 16 MiB each (32 pending / 64 MiB pending total, 16 per
+  turn, 30-minute pending TTL from upload; consumed files retained on disk up to
+  128 MiB with oldest-first pruning and removed on shutdown; pastes over 512
+  lines or 64 KiB upload as removable attachments in the web UI; note that the
+  `read` tool paginates by line, so multi-line attachments read in chunks while
+  a single line over 64 KiB is truncated); bounded view (200 turns / 2 MiB; 1
+  MiB / 1024 items per turn); 4 MiB / 2048-event replay and per-client buffers;
+  at most 16 concurrent SSE streams.

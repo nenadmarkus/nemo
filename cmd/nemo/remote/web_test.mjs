@@ -109,6 +109,32 @@ function createMockServer(handlers) {
       res.end(JSON.stringify({ turn: 'ep:t1' }));
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/attachments') {
+      const body = await readBody(req);
+      if (handlers.onUploadAttachment) {
+        await handlers.onUploadAttachment(req, res, body, url);
+        return;
+      }
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'att-default',
+          lines: body.split('\n').length,
+          bytes: Buffer.byteLength(body, 'utf8'),
+        })
+      );
+      return;
+    }
+    if (req.method === 'DELETE' && url.pathname.startsWith('/attachments/')) {
+      const id = decodeURIComponent(url.pathname.slice('/attachments/'.length));
+      if (handlers.onDeleteAttachment) {
+        await handlers.onDeleteAttachment(req, res, id, url);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id }));
+      return;
+    }
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'not found' }));
   });
@@ -164,13 +190,20 @@ async function openTrackedPage(browser, url) {
     page,
     consoleErrors,
     pageErrors,
-    async assertNoErrors({ allowHttpErrors = false } = {}) {
+    async assertNoErrors({ allowHttpErrors = false, allowedHttpStatuses = null } = {}) {
       const violations = await page.evaluate(() => window.__cspViolations || []);
       assert.deepEqual(violations, [], `CSP violations detected: ${JSON.stringify(violations)}`);
       assert.deepEqual(pageErrors, [], `Page errors detected: ${JSON.stringify(pageErrors)}`);
-      const filtered = allowHttpErrors
-        ? consoleErrors.filter((m) => !m.includes('Failed to load resource: the server responded with a status of'))
-        : consoleErrors;
+      const filtered = consoleErrors.filter((m) => {
+        if (!m.includes('Failed to load resource: the server responded with a status of')) {
+          return true;
+        }
+        if (allowHttpErrors) return false;
+        if (Array.isArray(allowedHttpStatuses)) {
+          return !allowedHttpStatuses.some((code) => m.includes(`status of ${code}`));
+        }
+        return true;
+      });
       assert.deepEqual(filtered, [], `Console errors detected: ${JSON.stringify(filtered)}`);
     },
     async close() {
@@ -1024,6 +1057,281 @@ test('6. XSS safety across all fields, auto-scroll sticky/non-hijack, and growIn
     assert.ok(resetHeight <= initialHeight + 2, `expected textarea height to reset: ${resetHeight} vs ${initialHeight}`);
 
     await sess.assertNoErrors();
+  } finally {
+    await sess.close();
+    await srv.close();
+  }
+});
+
+// 7. Large paste attachments: inline threshold, upload/remove pills, send lock, retryable errors, 401/restart handling
+test('7. Large paste attachments: threshold, upload/X remove, send lock, retry, 401/epoch preservation & restart clear', async (browser) => {
+  const uploads = [];
+  const deletes = [];
+  const messages = [];
+  let nextAttID = 0;
+  let nextSeq = 0;
+  let currentEpoch = 'ep1';
+  let requiredToken = '';
+  let nextUploadStatus = 201;
+  let nextUploadError = '';
+  let holdNextUpload = null;
+  let nextMsgStatus = 202;
+  let nextMsgErr = '';
+  let streamRes = null;
+
+  function emitTurnCycle(turnID, prompt) {
+    streamRes.write(sseFrame(`${currentEpoch}:${++nextSeq}`, 'turnStart', { turn: turnID, prompt }));
+    streamRes.write(
+      sseFrame(`${currentEpoch}:${++nextSeq}`, 'turnEnd', {
+        turn: turnID,
+        status: 'ok',
+        in_context: true,
+        usage: { prompt_tokens: 1, completion_tokens: 1, cached_tokens: 0, reasoning_tokens: 0, cost_usd: 0 },
+        session_usage: { prompt_tokens: 1, completion_tokens: 1, cached_tokens: 0, reasoning_tokens: 0, cost_usd: 0 },
+        truncated: false,
+      })
+    );
+  }
+
+  const srv = await createMockServer({
+    onEvents(req, res) {
+      if (requiredToken && req.headers['authorization'] !== 'Bearer ' + requiredToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      streamRes = res;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write(
+        sseFrame(`${currentEpoch}:${nextSeq}`, 'snapshot', {
+          version: 1,
+          epoch: currentEpoch,
+          cursor: `${currentEpoch}:${nextSeq}`,
+          running: false,
+          omitted: 0,
+          first_turn: '',
+          turns: [],
+        })
+      );
+    },
+    async onUploadAttachment(req, res, body) {
+      uploads.push({
+        ct: req.headers['content-type'],
+        body,
+      });
+      if (holdNextUpload) {
+        const waiter = holdNextUpload;
+        holdNextUpload = null;
+        await waiter;
+      }
+      if (nextUploadStatus !== 201) {
+        res.writeHead(nextUploadStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: nextUploadError }));
+        return;
+      }
+      const id = 'att-' + ++nextAttID;
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id,
+          lines: body.split('\n').length,
+          bytes: Buffer.byteLength(body, 'utf8'),
+        })
+      );
+    },
+    onDeleteAttachment(req, res, id) {
+      deletes.push(id);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id }));
+    },
+    onMessage(req, res, body) {
+      messages.push(JSON.parse(body));
+      if (nextMsgStatus !== 202) {
+        res.writeHead(nextMsgStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: nextMsgErr }));
+        return;
+      }
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ turn: `${currentEpoch}:t${messages.length}` }));
+    },
+  });
+
+  async function dispatchPaste(page, text) {
+    return page.evaluate((pasteText) => {
+      const el = document.getElementById('prompt-input');
+      el.focus();
+      const dt = new DataTransfer();
+      dt.setData('text/plain', pasteText);
+      const ev = new ClipboardEvent('paste', {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      const notCancelled = el.dispatchEvent(ev);
+      if (notCancelled) {
+        // Simulate browser default paste insertion when not preventDefault'd.
+        el.value += pasteText;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return { defaultPrevented: ev.defaultPrevented };
+    }, text);
+  }
+
+  const sess = await openTrackedPage(browser, srv.url);
+  try {
+    await sess.page.waitForFunction(() => document.getElementById('status').textContent === 'connected');
+    assert.equal(await sess.page.locator('#attachments').getAttribute('role'), 'list');
+
+    // Exact boundary (512 lines, <= 64 KiB) pastes inline; no attachment created.
+    const boundaryText = Array.from({ length: 512 }, (_, i) => 'l' + i).join('\n');
+    const rInline = await dispatchPaste(sess.page, boundaryText);
+    assert.equal(rInline.defaultPrevented, false, '512-line paste should stay inline');
+    assert.equal(uploads.length, 0);
+    assert.equal(await sess.page.locator('#attachments').evaluate((e) => e.classList.contains('hidden')), true);
+    await sess.page.fill('#prompt-input', '');
+
+    // Client-side > 16 MiB paste is rejected locally without hitting POST /attachments.
+    const tooHuge = 'a'.repeat(16 * 1024 * 1024 + 10);
+    const rTooHuge = await dispatchPaste(sess.page, tooHuge);
+    assert.equal(rTooHuge.defaultPrevented, true, '>16 MiB paste must be intercepted');
+    assert.equal(uploads.length, 0, '>16 MiB paste must not upload');
+    assert.match(await sess.page.locator('#form-error').textContent(), /maximum attachment size/i);
+
+    // > 512 lines (with CRLF) is intercepted, normalized to LF, NOT inserted inline, uploaded as attachment.
+    const bigLinesCRLF = Array.from({ length: 513 }, (_, i) => 'row-' + i).join('\r\n');
+    const rBigLines = await dispatchPaste(sess.page, bigLinesCRLF);
+    assert.equal(rBigLines.defaultPrevented, true, '>512-line paste must be intercepted');
+    assert.equal(await sess.page.locator('#prompt-input').inputValue(), '', 'textarea must stay empty');
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 1);
+    assert.equal(await sess.page.locator('#attachments .attachment').first().getAttribute('role'), 'listitem');
+    assert.equal(uploads.length, 1);
+    assert.match(uploads[0].ct, /^text\/plain/);
+    assert.equal(uploads[0].body.includes('\r'), false, 'CRLF must be normalized to LF');
+    assert.equal(uploads[0].body.split('\n').length, 513);
+
+    // > 64 KiB single line is also intercepted as a second attachment.
+    const bigBytes = 'x'.repeat(64 * 1024 + 10);
+    const rBigBytes = await dispatchPaste(sess.page, bigBytes);
+    assert.equal(rBigBytes.defaultPrevented, true, '>64 KiB paste must be intercepted');
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 2);
+    assert.equal(uploads.length, 2);
+
+    // Clicking X on first attachment removes it from UI and sends DELETE /attachments/att-1.
+    await sess.page.locator('#attachments .attachment').first().locator('.attachment-remove').click();
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment').length === 1);
+    await sess.page.waitForTimeout(50);
+    assert.deepEqual(deletes, ['att-1']);
+
+    // 409 error on POST /message preserves both draft text and remaining attachment!
+    nextMsgStatus = 409;
+    nextMsgErr = 'a turn is already running';
+    await sess.page.fill('#prompt-input', 'check this');
+    await sess.page.click('#send-btn');
+    await sess.page.waitForFunction(() => document.getElementById('form-error').textContent === 'a turn is already running');
+    assert.equal(await sess.page.locator('#prompt-input').inputValue(), 'check this');
+    assert.equal(await sess.page.locator('#attachments .attachment').count(), 1);
+
+    // Successful submit sends prompt + remaining attachment ID, clears composer,
+    // AND keeps Send disabled until SSE delivers turnStart/turnEnd!
+    nextMsgStatus = 202;
+    await sess.page.click('#send-btn');
+    await sess.page.waitForFunction(
+      () =>
+        document.getElementById('prompt-input').value === '' &&
+        document.getElementById('attachments').classList.contains('hidden')
+    );
+    assert.equal(await sess.page.locator('#send-btn').isDisabled(), true, 'Send must remain disabled after 202 until SSE turn completes');
+    assert.deepEqual(messages[messages.length - 1], {
+      prompt: 'check this',
+      attachments: ['att-2'],
+    });
+    emitTurnCycle('ep1:t2', 'check this');
+    await sess.page.waitForFunction(() => !document.getElementById('send-btn').disabled);
+
+    // Attachment-only submit (empty textarea) works via Enter key.
+    await dispatchPaste(sess.page, bigBytes);
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 1);
+    await sess.page.focus('#prompt-input');
+    await sess.page.keyboard.press('Enter');
+    await sess.page.waitForFunction(() => document.getElementById('attachments').classList.contains('hidden'));
+    assert.deepEqual(messages[messages.length - 1], {
+      prompt: '',
+      attachments: ['att-3'],
+    });
+    emitTurnCycle('ep1:t3', '[pasted]');
+    await sess.page.waitForFunction(() => !document.getElementById('send-btn').disabled);
+
+    // Server 413 drops pill permanently and shows server error.
+    nextUploadStatus = 413;
+    nextUploadError = 'attachment too large';
+    await dispatchPaste(sess.page, bigBytes);
+    await sess.page.waitForFunction(() => document.getElementById('form-error').textContent === 'attachment too large');
+    assert.equal(await sess.page.locator('#attachments .attachment').count(), 0);
+
+    // Retryable 429 keeps failed pill with retained text + Retry button, disabling Send until retried.
+    nextUploadStatus = 429;
+    nextUploadError = 'pending attachment limit reached';
+    await dispatchPaste(sess.page, bigBytes);
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment-failed').length === 1);
+    assert.equal(await sess.page.locator('#send-btn').isDisabled(), true, 'Send must be disabled while a failed attachment exists');
+    nextUploadStatus = 201;
+    await sess.page.locator('#attachments .attachment-retry').click();
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading):not(.attachment-failed)').length === 1);
+    assert.equal(await sess.page.locator('#send-btn').isDisabled(), false, 'Send must re-enable after retry succeeds');
+    // Remove retried attachment to clean slate.
+    await sess.page.locator('#attachments .attachment-remove').click();
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment').length === 0);
+
+    // Removing an in-flight upload disables Send while uploading, aborts cleanly, and re-enables Send.
+    let releaseUpload;
+    holdNextUpload = new Promise((resolve) => {
+      releaseUpload = resolve;
+    });
+    await dispatchPaste(sess.page, bigBytes);
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment-uploading').length === 1);
+    assert.equal(await sess.page.locator('#send-btn').isDisabled(), true, 'Send must be disabled while uploading');
+    await sess.page.locator('#attachments .attachment-remove').click();
+    assert.equal(await sess.page.locator('#attachments .attachment').count(), 0);
+    assert.equal(await sess.page.locator('#send-btn').isDisabled(), false, 'Send must re-enable after cancelling upload');
+    releaseUpload();
+    await sess.page.waitForTimeout(80);
+
+    // 401 on POST /message preserves pending attachment on SAME server epoch across re-auth!
+    await dispatchPaste(sess.page, bigBytes);
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 1);
+    requiredToken = 'tok-same-epoch';
+    nextMsgStatus = 401;
+    await sess.page.fill('#prompt-input', 'keep me');
+    await sess.page.click('#send-btn');
+    await sess.page.waitForFunction(() => !document.getElementById('auth-box').classList.contains('hidden'));
+    assert.equal(await sess.page.locator('#attachments .attachment').count(), 1, 'attachment must be preserved during 401 re-auth');
+    await sess.page.fill('#token-input', 'tok-same-epoch');
+    await sess.page.click('#auth-form button[type="submit"]');
+    await sess.page.waitForFunction(() => document.getElementById('status').textContent === 'connected');
+    assert.equal(await sess.page.locator('#attachments .attachment').count(), 1, 'attachment must survive same-epoch re-auth');
+    assert.equal(await sess.page.locator('#prompt-input').inputValue(), 'keep me');
+    nextMsgStatus = 202;
+
+    // Server restart (snapshot with new epoch) clears stale pending attachments.
+    currentEpoch = 'ep2';
+    streamRes.write(
+      sseFrame('ep2:0', 'snapshot', {
+        version: 1,
+        epoch: 'ep2',
+        cursor: 'ep2:0',
+        running: false,
+        omitted: 0,
+        first_turn: '',
+        turns: [],
+      })
+    );
+    await sess.page.waitForFunction(
+      () =>
+        document.getElementById('attachments').classList.contains('hidden') &&
+        document.getElementById('form-error').textContent.includes('Server restarted')
+    );
+
+    await sess.assertNoErrors({ allowedHttpStatuses: [401, 409, 413, 429] });
   } finally {
     await sess.close();
     await srv.close();

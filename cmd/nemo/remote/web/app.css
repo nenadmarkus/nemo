@@ -183,6 +183,87 @@ body {
   border-top: 1px solid var(--border);
 }
 
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  padding: 0.25rem 0.4rem 0.25rem 0.6rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--text);
+}
+
+.attachment-uploading {
+  opacity: 0.7;
+  border-style: dashed;
+}
+
+.attachment-failed {
+  border-color: var(--err);
+}
+
+.attachment-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-retry {
+  flex: none;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.attachment-retry:hover,
+.attachment-retry:focus-visible {
+  background: var(--accent);
+  color: #fff;
+}
+
+.attachment-remove {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  line-height: 1;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.attachment-remove:hover,
+.attachment-remove:focus-visible {
+  background: var(--border);
+  color: var(--err);
+}
+
 #input-pill {
   width: 100%;
   min-width: 0;
@@ -242,6 +323,20 @@ button.danger { background: var(--err); }
     background: none;
     border-top: none;
     padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .attachments {
+    margin-bottom: 6px;
+  }
+
+  .attachment {
+    background: var(--panel);
+    border-radius: 14px;
+  }
+
+  .attachment-remove {
+    min-width: 32px;
+    min-height: 32px;
   }
 
   #input-pill {

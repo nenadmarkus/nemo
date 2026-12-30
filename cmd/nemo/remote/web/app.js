@@ -4,6 +4,10 @@
   const PROTOCOL_VERSION = 1;
   const TOKEN_KEY = 'nemo_remote_token';
   const SILENCE_TIMEOUT_MS = 45000;
+  const PASTE_FILE_LINES = 512;
+  const PASTE_FILE_BYTES = 64 * 1024;
+  const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+  const utf8Encoder = new TextEncoder();
 
   const statusEl = document.getElementById('status');
   const authBox = document.getElementById('auth-box');
@@ -13,6 +17,7 @@
   const bannerEl = document.getElementById('banner');
   const transcriptEl = document.getElementById('transcript');
   const promptForm = document.getElementById('prompt-form');
+  const attachmentsEl = document.getElementById('attachments');
   const promptInput = document.getElementById('prompt-input');
   const sendBtn = document.getElementById('send-btn');
   const cancelBtn = document.getElementById('cancel-btn');
@@ -27,12 +32,36 @@
   let cursor = '';
   let omitted = 0;
   let running = false;
+  let awaitingTurnStart = false;
   let turns = [];
   let streamAbort = null;
   let reconnectTimer = null;
   let backoffMs = 500;
   let protocolError = false;
+  let attachments = [];
+  let nextAttachmentNum = 0;
   const coarsePointer = window.matchMedia('(pointer: coarse)');
+
+  function countLines(s) {
+    let n = 1;
+    let idx = -1;
+    while ((idx = s.indexOf('\n', idx + 1)) !== -1) n++;
+    return n;
+  }
+
+  function utf8ByteLength(s) {
+    return utf8Encoder.encode(s).length;
+  }
+
+  function humanBytes(n) {
+    if (n < 1000) return n + ' B';
+    if (n < 999950) return (n / 1000).toFixed(1) + ' KB';
+    return (n / 1000000).toFixed(1) + ' MB';
+  }
+
+  function hasBlockingAttachments() {
+    return attachments.some((a) => a.status === 'uploading' || a.status === 'failed');
+  }
 
   function growInput() {
     promptInput.style.height = 'auto';
@@ -60,6 +89,7 @@
     cursor = '';
     omitted = 0;
     running = false;
+    awaitingTurnStart = false;
     turns = [];
     render();
   }
@@ -210,14 +240,187 @@
       transcriptEl.scrollTop = transcriptEl.scrollHeight;
     }
 
+    updateControls();
+  }
+
+  function updateControls() {
     const act = activeTurn();
     running = !!act;
-    sendBtn.disabled = running || protocolError || !authBox.classList.contains('hidden');
+    sendBtn.disabled =
+      running ||
+      awaitingTurnStart ||
+      protocolError ||
+      !authBox.classList.contains('hidden') ||
+      hasBlockingAttachments();
     if (act) {
       cancelBtn.classList.remove('hidden');
     } else {
       cancelBtn.classList.add('hidden');
     }
+  }
+
+  function deleteAttachmentOnServer(id) {
+    if (!id) return;
+    fetch('/attachments/' + encodeURIComponent(id), {
+      method: 'DELETE',
+      headers: authHeaders(),
+    }).catch(() => {});
+  }
+
+  function removeAttachment(att) {
+    const idx = attachments.indexOf(att);
+    if (idx === -1) return;
+    att.removed = true;
+    att.text = null;
+    attachments.splice(idx, 1);
+    if (att.abort) {
+      att.abort.abort();
+      att.abort = null;
+    }
+    if (att.id) {
+      deleteAttachmentOnServer(att.id);
+    }
+    showFormError('');
+    renderAttachments();
+  }
+
+  function renderAttachments() {
+    if (attachments.length === 0) {
+      attachmentsEl.classList.add('hidden');
+      attachmentsEl.replaceChildren();
+      updateControls();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const att of attachments) {
+      let cls = 'attachment';
+      if (att.status === 'uploading') cls += ' attachment-uploading';
+      else if (att.status === 'failed') cls += ' attachment-failed';
+      const pill = el('span', cls);
+      pill.setAttribute('role', 'listitem');
+      pill.dataset.localId = String(att.localId);
+      if (att.id) pill.dataset.id = att.id;
+
+      let text =
+        'paste #' + att.localId + ' · ' + att.lines + ' lines, ' + humanBytes(att.bytes);
+      if (att.status === 'uploading') text += ' (uploading…)';
+      else if (att.status === 'failed') text += ' (failed)';
+      pill.appendChild(el('span', 'attachment-label', text));
+
+      if (att.status === 'failed' && att.text !== null) {
+        const retryBtn = el('button', 'attachment-retry', 'Retry');
+        retryBtn.type = 'button';
+        retryBtn.setAttribute('aria-label', 'Retry uploading paste #' + att.localId);
+        retryBtn.addEventListener('click', () => startAttachmentUpload(att));
+        pill.appendChild(retryBtn);
+      }
+
+      const btn = el('button', 'attachment-remove', '×');
+      btn.type = 'button';
+      btn.setAttribute('aria-label', 'Remove paste #' + att.localId);
+      btn.title = 'Remove attachment';
+      btn.addEventListener('click', () => removeAttachment(att));
+      pill.appendChild(btn);
+
+      frag.appendChild(pill);
+    }
+    attachmentsEl.replaceChildren(frag);
+    attachmentsEl.classList.remove('hidden');
+    updateControls();
+  }
+
+  async function startAttachmentUpload(att) {
+    if (att.removed || att.text === null) return;
+    showFormError('');
+    const ctrl = new AbortController();
+    att.status = 'uploading';
+    att.abort = ctrl;
+    const uploadEpoch = epoch;
+    renderAttachments();
+
+    try {
+      const resp = await fetch('/attachments', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }),
+        body: att.text,
+        signal: ctrl.signal,
+      });
+      att.abort = null;
+
+      if (resp.status === 401) {
+        if (!att.removed) {
+          att.status = 'failed';
+          renderAttachments();
+        }
+        promptForToken('Token rejected or server restarted. Enter the current token.');
+        return;
+      }
+
+      if (!resp.ok) {
+        let msg = 'upload failed (' + resp.status + ')';
+        try {
+          const j = await resp.json();
+          if (j && j.error) msg = j.error;
+        } catch (_) {}
+        if (!att.removed) {
+          if (resp.status === 413) {
+            // Permanently too large for server; drop pill and report error.
+            att.text = null;
+            const idx = attachments.indexOf(att);
+            if (idx !== -1) attachments.splice(idx, 1);
+          } else {
+            att.status = 'failed';
+          }
+          renderAttachments();
+          showFormError(msg);
+        }
+        return;
+      }
+
+      const data = await resp.json();
+      if (att.removed) {
+        if (data && data.id) deleteAttachmentOnServer(data.id);
+        return;
+      }
+      att.id = data.id;
+      att.lines = data.lines;
+      att.bytes = data.bytes;
+      att.epoch = epoch || uploadEpoch;
+      att.text = null;
+      att.status = 'ready';
+      renderAttachments();
+    } catch (err) {
+      att.abort = null;
+      if (att.removed || (err && err.name === 'AbortError')) return;
+      att.status = 'failed';
+      renderAttachments();
+      showFormError('upload error: ' + err.message);
+    }
+  }
+
+  function queuePasteAttachment(text, lines, bytes) {
+    if (bytes > MAX_ATTACHMENT_BYTES) {
+      showFormError(
+        'paste too large (' +
+          humanBytes(bytes) +
+          '); maximum attachment size is ' +
+          humanBytes(MAX_ATTACHMENT_BYTES)
+      );
+      return;
+    }
+    const att = {
+      localId: ++nextAttachmentNum,
+      id: null,
+      epoch: '',
+      text,
+      lines,
+      bytes,
+      status: 'uploading',
+      removed: false,
+      abort: null,
+    };
+    attachments.push(att);
+    startAttachmentUpload(att);
   }
 
   function findTurn(id) {
@@ -255,7 +458,18 @@
       cursor = data.cursor || id || '';
       omitted = data.omitted || 0;
       running = !!data.running;
+      awaitingTurnStart = false;
       turns = Array.isArray(data.turns) ? data.turns : [];
+      if (epoch && attachments.length > 0) {
+        const before = attachments.length;
+        attachments = attachments.filter(
+          (a) => !(a.status === 'ready' && a.epoch && a.epoch !== epoch)
+        );
+        if (attachments.length !== before) {
+          renderAttachments();
+          showFormError('Server restarted; pending attachments were cleared.');
+        }
+      }
       backoffMs = 500;
       setStatus('connected');
       render();
@@ -281,6 +495,7 @@
     }
 
     if (eventType === 'turnStart') {
+      awaitingTurnStart = false;
       turns.push({
         id: data.turn,
         prompt: data.prompt || '',
@@ -345,6 +560,7 @@
     }
 
     if (eventType === 'turnEnd') {
+      awaitingTurnStart = false;
       turn.status = data.status || 'failed';
       turn.error = data.error || '';
       turn.in_context = !!data.in_context;
@@ -486,21 +702,28 @@
 
   async function submitPrompt() {
     const text = promptInput.value;
-    if (!text.trim()) return;
+    if (awaitingTurnStart || hasBlockingAttachments()) return;
+    const readyIds = attachments.filter((a) => a.status === 'ready' && a.id).map((a) => a.id);
+    if (!text.trim() && readyIds.length === 0) return;
     showFormError('');
-    sendBtn.disabled = true;
+    awaitingTurnStart = true;
+    updateControls();
     try {
+      const payload =
+        readyIds.length > 0 ? { prompt: text, attachments: readyIds } : { prompt: text };
       const resp = await fetch('/message', {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ prompt: text }),
+        body: JSON.stringify(payload),
       });
       if (resp.status === 401) {
-        // Preserve unsent draft prompt while re-authenticating.
+        awaitingTurnStart = false;
+        // Preserve unsent draft prompt and pending attachments while re-authenticating.
         promptForToken('Token rejected or server restarted. Enter the current token.');
         return;
       }
       if (!resp.ok) {
+        awaitingTurnStart = false;
         let msg = 'request failed (' + resp.status + ')';
         try {
           const j = await resp.json();
@@ -512,7 +735,12 @@
       }
       promptInput.value = '';
       promptInput.style.height = 'auto';
+      const sentSet = new Set(readyIds);
+      attachments = attachments.filter((a) => !sentSet.has(a.id));
+      // Keep awaitingTurnStart=true until SSE delivers turnStart/turnEnd/snapshot.
+      renderAttachments();
     } catch (err) {
+      awaitingTurnStart = false;
       showFormError('network error: ' + err.message);
       render();
     }
@@ -534,6 +762,21 @@
   });
 
   promptInput.addEventListener('input', growInput);
+
+  promptInput.addEventListener('paste', (e) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const raw = cd.getData('text/plain');
+    if (!raw) return;
+    const text = raw.replace(/\r\n?/g, '\n');
+    const lines = countLines(text);
+    const bytes = utf8ByteLength(text);
+    if (lines <= PASTE_FILE_LINES && bytes <= PASTE_FILE_BYTES) {
+      return;
+    }
+    e.preventDefault();
+    queuePasteAttachment(text, lines, bytes);
+  });
 
   // Mobile visualViewport pinning: keep shell height synced to visible
   // viewport (including on-screen keyboard) and regrow the textarea on resize.
