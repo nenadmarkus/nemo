@@ -1516,15 +1516,15 @@ func TestParseGitignoreAndGitFilterEdgeCases(t *testing.T) {
 		isDir bool
 		want  bool
 	}{
-		{"a.log", false, true},               // CRLF + trailing spaces stripped
-		{"keep.log", false, true},            // re-ignored after negation
-		{"src/gen", false, true},             // mid-path slash anchored
-		{"src/gen", true, true},              // mid-path slash dirOnly
-		{"nested/src/gen", false, false},     // anchored: does NOT match nested
-		{"nested/src/gen", true, false},      // anchored dirOnly: does NOT match nested
-		{"src/out/drop.go", false, true},     // anchored glob
-		{"src/out/keep.go", false, false},    // anchored negation
-		{"[unclosed", false, false},          // malformed glob does not match or panic
+		{"a.log", false, true},            // CRLF + trailing spaces stripped
+		{"keep.log", false, true},         // re-ignored after negation
+		{"src/gen", false, true},          // mid-path slash anchored
+		{"src/gen", true, true},           // mid-path slash dirOnly
+		{"nested/src/gen", false, false},  // anchored: does NOT match nested
+		{"nested/src/gen", true, false},   // anchored dirOnly: does NOT match nested
+		{"src/out/drop.go", false, true},  // anchored glob
+		{"src/out/keep.go", false, false}, // anchored negation
+		{"[unclosed", false, false},       // malformed glob does not match or panic
 	}
 	for _, tt := range tests {
 		if got := g.ignored(tt.rel, tt.isDir); got != tt.want {

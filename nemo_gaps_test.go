@@ -150,7 +150,7 @@ func TestFetchToolMethodBodyHeadersAndNon2xx(t *testing.T) {
 		"method": "post",
 		"body":   "hello-body",
 		"headers": map[string]any{
-			"X-Custom": "val1",
+			"X-Custom":  "val1",
 			"X-Ignored": 42, // non-string ignored
 		},
 	})
@@ -615,12 +615,14 @@ func TestAgentRunEmptyReplyNudgeRecoveryAndExhaustion(t *testing.T) {
 		}
 	}
 
-	// Case 2: 2nd reply ALSO empty -> returns error and pops empty assistant stub.
+	// Case 2: 2nd reply ALSO empty (with usage) -> returns error, pops empty assistant stub,
+	// and keeps LastUsageMsgCount aligned with len(s2.Messages).
 	var calls2 int32
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls2, 1)
 		writeSSEChunks(w, map[string]any{
 			"choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 120, "completion_tokens": 5},
 		})
 	}))
 	defer srv2.Close()
@@ -642,6 +644,9 @@ func TestAgentRunEmptyReplyNudgeRecoveryAndExhaustion(t *testing.T) {
 	}
 	if len(s2.Messages) != 2 || s2.Messages[0]["role"] != "user" || s2.Messages[1]["role"] != "user" {
 		t.Errorf("unexpected messages after empty-reply exhaustion: %v", messageRoles(s2.Messages))
+	}
+	if s2.LastUsageMsgCount != len(s2.Messages) {
+		t.Errorf("LastUsageMsgCount = %d, want %d (aligned with len(Messages))", s2.LastUsageMsgCount, len(s2.Messages))
 	}
 }
 
@@ -923,7 +928,9 @@ func TestAgentRunCancelMaxIterCallbacksUsageAndSystemPrompt(t *testing.T) {
 		func(c string) { content.WriteString(c) },
 		nil,
 		func(id, name, args string) { starts = append(starts, id+":"+name) },
-		func(id, name, args string, ok bool, detail string) { ends = append(ends, fmt.Sprintf("%s:%s:%v:%s", id, name, ok, detail)) },
+		func(id, name, args string, ok bool, detail string) {
+			ends = append(ends, fmt.Sprintf("%s:%s:%v:%s", id, name, ok, detail))
+		},
 	)
 	if err != nil {
 		t.Fatalf("turn1 err = %v", err)
@@ -1330,7 +1337,7 @@ func TestReasoningDetailsAccumulatorEdgeCases(t *testing.T) {
 	if !acc.add([]any{
 		map[string]any{"type": "reasoning.text", "text": "part1"},
 		map[string]any{"type": "reasoning.text", "text": "part2", "format": nil}, // nil must not wipe or add nil
-		map[string]any{"text": "part3"},                                         // empty type continues latest non-encrypted
+		map[string]any{"text": "part3"},                                          // empty type continues latest non-encrypted
 	}) {
 		t.Fatal("expected add to return true")
 	}

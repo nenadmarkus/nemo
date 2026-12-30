@@ -2146,10 +2146,11 @@ func toolMessage(callID, text string, imageURLs []string) map[string]any {
 // assistant message and reports them. onToolStart fires as each call is
 // dispatched — in issue order, from one goroutine, so callbacks need no
 // locking — while onToolEnd fires with the result once the batch has
-// finished, also in call order. Non-mutating calls run
-// concurrently, bounded by maxConcurrentToolCalls; mutating calls
-// (write/edit/delete) execute inline, one at a time in issue order, so
-// read-modify-write tools never race each other — two concurrent edits
+// finished, also in call order. Non-mutating calls run concurrently,
+// bounded by maxConcurrentToolCalls; mutating calls (write/edit/delete)
+// wait for earlier non-mutating calls and execute inline, one at a time in
+// issue order (so later reads are also deferred until the mutating call
+// completes), preventing read-modify-write races — two concurrent edits
 // could otherwise lose an update. Tool messages are appended, and
 // buffered previews replayed through the caller's display emitter, in
 // call order regardless of completion order, keeping the history
@@ -2620,8 +2621,12 @@ func (ag *Agent) Run(
 		if len(toolCalls) == 0 {
 			if msg["content"] == nil {
 				// Drop the empty assistant message so history never keeps
-				// an empty assistant stub (whether nudging or failing).
+				// an empty assistant stub (whether nudging or failing), and
+				// keep LastUsageMsgCount aligned with len(s.Messages).
 				s.Messages = s.Messages[:len(s.Messages)-1]
+				if s.LastUsageMsgCount > len(s.Messages) {
+					s.LastUsageMsgCount = len(s.Messages)
+				}
 				if nudges < maxNudges {
 					nudges++
 					if onSystem != nil {

@@ -570,8 +570,11 @@ func driveRun(id int, ctx context.Context, prevDone <-chan struct{}, done chan s
 
 	// A panic must not kill the module; snapshot session state and report it
 	// as this turn's done event — unless already superseded.
+	snapped := false
 	defer func() {
-		r.snapshotSession()
+		if !snapped {
+			r.snapshotSession()
+		}
 		if rec := recover(); rec != nil {
 			emit("done", map[string]any{"error": fmt.Sprintf("panic: %v", rec)})
 		}
@@ -614,6 +617,7 @@ func driveRun(id int, ctx context.Context, prevDone <-chan struct{}, done chan s
 	)
 
 	r.snapshotSession()
+	snapped = true
 	emit("done", map[string]any{"error": errString(err), "usage": r.usageString()})
 }
 
@@ -698,8 +702,11 @@ func driveCompact(id int, ctx context.Context, prevDone <-chan struct{}, done ch
 		}
 	}
 
+	snapped := false
 	defer func() {
-		r.snapshotSession()
+		if !snapped {
+			r.snapshotSession()
+		}
 		if rec := recover(); rec != nil {
 			emit("done", map[string]any{"error": fmt.Sprintf("panic: %v", rec)})
 		}
@@ -725,6 +732,7 @@ func driveCompact(id int, ctx context.Context, prevDone <-chan struct{}, done ch
 		emit("system", map[string]any{"message": "nothing to compact"})
 	}
 	r.snapshotSession()
+	snapped = true
 	emit("done", map[string]any{
 		"error":   errString(err),
 		"usage":   r.usageString(),

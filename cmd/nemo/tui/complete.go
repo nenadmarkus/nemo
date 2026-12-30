@@ -40,6 +40,7 @@ func (fileCompleter) Complete(token string, first bool) []string {
 
 	dir, prefix := ".", token
 	if strings.HasPrefix(token, "~") {
+		// "~" always expands against the current user's home (not ~otheruser).
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil

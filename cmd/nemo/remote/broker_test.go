@@ -539,7 +539,7 @@ func TestBrokerTruncationTurnLimitsAndTrimOrdering(t *testing.T) {
 			onC("dropped")
 			// Tool started after cap should have no visible item.
 			onTS("c2", "late_tool", `{}`)
-			onTE("c2", "late_tool", `{}` , true, "late detail")
+			onTE("c2", "late_tool", `{}`, true, "late detail")
 			// Earlier open tool must still close with OmittedDetailMarker.
 			onTE("c1", "open_tool", `{}`, true, "huge detail")
 			return nil
@@ -775,12 +775,14 @@ func TestBrokerDisplayLifecycleAndLimits(t *testing.T) {
 		writeTool := nemo.NewWriteTool()
 		bigDisplay := strings.Repeat("中", MaxDisplayBytes/3+100)
 		var b *Broker
+		var runCtx context.Context
 		runner := funcRunner{fn: func(
 			ctx context.Context, s *nemo.Session, msg string,
 			onR, onC, onS func(string),
 			onTS func(string, string, string),
 			onTE func(string, string, string, bool, string),
 		) error {
+			runCtx = ctx
 			onC("before")
 			if _, err := writeTool.Handler(ctx, map[string]any{
 				"path":    filepath.Join(dir, "small.txt"),
@@ -795,14 +797,6 @@ func TestBrokerDisplayLifecycleAndLimits(t *testing.T) {
 					b.onDisplay(b.active.id, bigDisplay)
 				}
 			})
-			// Late display after turn end must be ignored.
-			go func() {
-				time.Sleep(25 * time.Millisecond)
-				_, _ = writeTool.Handler(ctx, map[string]any{
-					"path":    filepath.Join(dir, "late.txt"),
-					"content": "late display",
-				})
-			}()
 			return nil
 		}}
 
@@ -864,8 +858,12 @@ func TestBrokerDisplayLifecycleAndLimits(t *testing.T) {
 			t.Fatalf("snapshot display[1] mismatch with live: snap=%+v live=%+v", items[3], displays[1])
 		}
 
-		// Wait past late display callback and confirm nothing emitted.
-		time.Sleep(50 * time.Millisecond)
+		// Late display after turn end must be ignored (b.do barrier guarantees callback ran).
+		_, _ = writeTool.Handler(runCtx, map[string]any{
+			"path":    filepath.Join(dir, "late.txt"),
+			"content": "late display",
+		})
+		_ = b.do(context.Background(), func() {})
 		if ev, ok := c.pop(); ok {
 			t.Fatalf("unexpected late event after turnEnd: %+v", ev)
 		}
@@ -1745,6 +1743,61 @@ func TestBrokerConcurrencyAndLifecycleEdgeCases(t *testing.T) {
 		items2 := snap.Turns[1].Items
 		if len(items2) != 1 || items2[0].Kind != KindTool || items2[0].Status != ToolRunning {
 			t.Fatalf("expected open tool to remain running on failed turn, got %+v", items2)
+		}
+	})
+
+	t.Run("re-entrant triggerTurnTruncation via closeOpenStream emits single notice", func(t *testing.T) {
+		var b *Broker
+		runner := funcRunner{fn: func(
+			ctx context.Context, s *nemo.Session, msg string,
+			onR, onC, onS func(string),
+			onTS func(string, string, string),
+			onTE func(string, string, string, bool, string),
+		) error {
+			onC("hi")
+			// Simulate open stream with held tail exceeding maxTurnBytes when
+			// triggerTurnTruncation(act, false) runs (e.g. item-cap or tool-end path).
+			b.enqueueCallback(func() {
+				if b.active != nil {
+					b.active.rec.streamHold = "held-tail"
+					b.active.rec.estBytes = b.maxTurnBytes
+					b.triggerTurnTruncation(b.active, false)
+				}
+			})
+			return nil
+		}}
+		b, _ = NewBroker(runner, BrokerOptions{MaxTurnBytes: 2048})
+		defer b.Shutdown(time.Second, 0)
+		c, _, _, _ := b.Subscribe(context.Background(), "")
+		defer b.Unsubscribe(c)
+
+		id, err := b.StartTurn(context.Background(), "reenter")
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs, end := waitTurnEnd(t, c, id)
+		if !end.Truncated {
+			t.Fatalf("expected truncated turn, got %+v", end)
+		}
+		notices := 0
+		for _, ev := range evs {
+			if ev.Type == "system" && ev.Payload.(TextEvent).Text == TurnTruncatedNotice {
+				notices++
+			}
+		}
+		if notices != 1 {
+			t.Fatalf("expected exactly 1 TurnTruncatedNotice SSE event, got %d", notices)
+		}
+		c2, snap, _, _ := b.Subscribe(context.Background(), "")
+		defer b.Unsubscribe(c2)
+		snapNotices := 0
+		for _, it := range snap.Turns[0].Items {
+			if it.Kind == KindSystem && it.Text == TurnTruncatedNotice {
+				snapNotices++
+			}
+		}
+		if snapNotices != 1 {
+			t.Fatalf("expected exactly 1 TurnTruncatedNotice item in snapshot, got %d: %+v", snapNotices, snap.Turns[0].Items)
 		}
 	})
 }

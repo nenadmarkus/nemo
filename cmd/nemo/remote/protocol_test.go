@@ -45,9 +45,9 @@ func TestTruncateUTF8Included(t *testing.T) {
 
 	t.Run("multi-byte UTF-8 straddling every boundary", func(t *testing.T) {
 		samples := []string{
-			strings.Repeat("é", 12),      // 2-byte runes
-			strings.Repeat("中", 10),      // 3-byte runes
-			strings.Repeat("🚀", 8),       // 4-byte runes
+			strings.Repeat("é", 12), // 2-byte runes
+			strings.Repeat("中", 10), // 3-byte runes
+			strings.Repeat("🚀", 8),  // 4-byte runes
 			"a" + "é" + "中" + "🚀" + "z" + "中🚀é" + "end",
 		}
 		for _, s := range samples {
@@ -72,7 +72,7 @@ func TestTruncateUTF8Included(t *testing.T) {
 	t.Run("marker length >= limit including multi-byte marker", func(t *testing.T) {
 		markers := []string{
 			TruncationMarker,
-			"…[截断]", // 3-byte ellipsis + ASCII + 3-byte CJK
+			"…[截断]",  // 3-byte ellipsis + ASCII + 3-byte CJK
 			"🚀[cut]", // 4-byte emoji + ASCII
 		}
 		input := strings.Repeat("hello world ", 5)

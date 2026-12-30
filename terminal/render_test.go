@@ -200,6 +200,11 @@ func TestWrapStyledEdgeCasesAndEscSeq(t *testing.T) {
 	if got := WrapStyled(oscST, 4); len(got) != 1 || got[0] != oscST {
 		t.Errorf("OSC ST wrap = %q", got)
 	}
+	// Unterminated OSC mid-line consumes the remainder as documented on escSeq.
+	untermOSC := "ab\x1b]0;unterminated"
+	if got := WrapStyled(untermOSC, 2); len(got) != 1 || got[0] != untermOSC {
+		t.Errorf("unterminated OSC wrap = %q", got)
+	}
 
 	// escSeq direct edge cases.
 	escTests := []struct {

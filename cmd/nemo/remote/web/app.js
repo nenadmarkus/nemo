@@ -451,16 +451,8 @@
         }
       }
       if (buf.length > 0) {
-        let nl;
-        while ((nl = buf.indexOf('\n')) !== -1) {
-          const line = buf.slice(0, nl);
-          buf = buf.slice(nl + 1);
-          processLine(line);
-        }
-        if (buf.length > 0) {
-          processLine(buf);
-          buf = '';
-        }
+        processLine(buf);
+        buf = '';
       }
       if (evData.length > 0) {
         dispatch();

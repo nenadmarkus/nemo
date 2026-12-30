@@ -102,10 +102,10 @@ type turnRecord struct {
 }
 
 type pendingTool struct {
-	callID   string
-	name     string
-	itemIdx  int    // index into turnRecord.turn.Items, or -1 if suppressed by turn cap
-	itemID   string // "" if suppressed
+	callID  string
+	name    string
+	itemIdx int    // index into turnRecord.turn.Items, or -1 if suppressed by turn cap
+	itemID  string // "" if suppressed
 }
 
 type activeTurn struct {
@@ -642,6 +642,9 @@ func (b *Broker) triggerTurnTruncation(act *activeTurn, cutOpenStream bool) {
 		}, 96+len(act.id)+len(itemID)+jsonStringCost(TruncationMarker))
 	}
 	b.closeOpenStream(act)
+	if rec.turn.Truncated {
+		return
+	}
 
 	rec.turn.Truncated = true
 	noticeID := b.nextItemID(act)

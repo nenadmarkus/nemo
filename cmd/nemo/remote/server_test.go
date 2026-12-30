@@ -1104,6 +1104,29 @@ func TestServerMessageCancelDecodeAuthAndCrossOrigin(t *testing.T) {
 		return resp
 	}
 
+	waitTurnDone := func(t *testing.T, resp *http.Response) {
+		t.Helper()
+		var body struct {
+			Turn string `json:"turn"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode turn response: %v", err)
+		}
+		resp.Body.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var running bool
+			_ = srv.Broker().do(context.Background(), func() {
+				running = srv.Broker().active != nil && srv.Broker().active.id == body.Turn
+			})
+			if !running {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for turn %s to finish", body.Turn)
+	}
+
 	assertAPISecurityHeaders := func(t *testing.T, h http.Header) {
 		t.Helper()
 		if h.Get("Cache-Control") != "no-store" ||
@@ -1176,11 +1199,11 @@ func TestServerMessageCancelDecodeAuthAndCrossOrigin(t *testing.T) {
 			"Origin":         ts.URL,
 			"Sec-Fetch-Site": "same-origin",
 		})
-		r4.Body.Close()
 		if r4.StatusCode != http.StatusAccepted {
+			r4.Body.Close()
 			t.Fatalf("same-origin POST /message: want 202, got %d", r4.StatusCode)
 		}
-		time.Sleep(30 * time.Millisecond)
+		waitTurnDone(t, r4)
 
 		// OPTIONS /message -> 405 with Allow: POST; POST / -> 405 with Allow: GET.
 		rOpt := doReq("OPTIONS", "/message", "", "", "", nil)
@@ -1236,11 +1259,11 @@ func TestServerMessageCancelDecodeAuthAndCrossOrigin(t *testing.T) {
 			t.Fatalf("test setup error: len=%d", len(exactBody))
 		}
 		rExact := doReq("POST", "/message", exactBody, "Bearer "+tok, "application/json", nil)
-		rExact.Body.Close()
 		if rExact.StatusCode != http.StatusAccepted {
+			rExact.Body.Close()
 			t.Fatalf("exact 1 MiB body: got %d, want 202", rExact.StatusCode)
 		}
-		time.Sleep(30 * time.Millisecond)
+		waitTurnDone(t, rExact)
 	})
 
 	t.Run("busy 409, wrong turn cancel 409, and shutdown 503", func(t *testing.T) {
@@ -1331,10 +1354,27 @@ func TestServerEventsReplayHeadEmptySinceTimeoutOverflowAndRealDisplay(t *testin
 		ts := httptest.NewServer(srv.Handler())
 		defer ts.Close()
 
-		// Run one turn so seq advances.
-		pResp, _ := http.Post(ts.URL+"/message", "application/json", strings.NewReader(`{"prompt":"go"}`))
+		// Run one turn and wait deterministically for it to finish so seq advances.
+		pResp, err := http.Post(ts.URL+"/message", "application/json", strings.NewReader(`{"prompt":"go"}`))
+		if err != nil || pResp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST /message failed: %v %v", pResp, err)
+		}
+		var startedTurn struct {
+			Turn string `json:"turn"`
+		}
+		_ = json.NewDecoder(pResp.Body).Decode(&startedTurn)
 		pResp.Body.Close()
-		time.Sleep(50 * time.Millisecond)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var active bool
+			_ = srv.Broker().do(context.Background(), func() {
+				active = srv.Broker().active != nil && srv.Broker().active.id == startedTurn.Turn
+			})
+			if !active {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 
 		// Valid ?since=<epoch>:0 replays missed events without snapshot and sets SSE headers.
 		r1, err := http.Get(ts.URL + "/events?since=" + srv.Broker().Epoch() + ":0")

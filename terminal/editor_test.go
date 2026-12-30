@@ -744,7 +744,7 @@ func TestEditorSortAtomsInsertShiftAndDeleteRange(t *testing.T) {
 	e.Key(Key{Name: KeyPasteStart})
 	e.Key(Key{Name: KeyRune, R: '1'})
 	e.Key(Key{Name: KeyPasteEnd})
-	e.Insert("-") // shifts [two]
+	e.Insert("-")           // shifts [two]
 	e.insertRunesAt(0, nil) // no-op branch
 
 	if got := e.Text(); got != "[one]-[two]" {
