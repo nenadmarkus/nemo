@@ -28,10 +28,14 @@ function sseFrame(id, event, payload) {
   return `id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
-async function readBody(req) {
+async function readBodyBuf(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+
+async function readBody(req) {
+  return (await readBodyBuf(req)).toString('utf8');
 }
 
 function createMockServer(handlers) {
@@ -110,17 +114,21 @@ function createMockServer(handlers) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/attachments') {
-      const body = await readBody(req);
+      const buf = await readBodyBuf(req);
+      const ct = req.headers['content-type'] || '';
+      const body = ct.startsWith('text/') ? buf.toString('utf8') : buf;
       if (handlers.onUploadAttachment) {
-        await handlers.onUploadAttachment(req, res, body, url);
+        await handlers.onUploadAttachment(req, res, body, url, buf);
         return;
       }
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           id: 'att-default',
-          lines: body.split('\n').length,
-          bytes: Buffer.byteLength(body, 'utf8'),
+          kind: ct.startsWith('image/') ? 'image' : 'text',
+          media_type: ct.split(';')[0] || 'text/plain',
+          lines: ct.startsWith('text/') ? buf.toString('utf8').split('\n').length : 0,
+          bytes: buf.length,
         })
       );
       return;
@@ -1332,6 +1340,194 @@ test('7. Large paste attachments: threshold, upload/X remove, send lock, retry, 
     );
 
     await sess.assertNoErrors({ allowedHttpStatuses: [401, 409, 413, 429] });
+  } finally {
+    await sess.close();
+    await srv.close();
+  }
+});
+
+// 8. Image paste, drag & drop, file picker, and browser-side resize + WebP conversion
+test('8. Image paste, drag & drop, file picker, browser resize to <=2000px WebP, and binary rejection', async (browser) => {
+  const uploads = [];
+  const deletes = [];
+  const messages = [];
+  let nextAttID = 0;
+  let nextSeq = 0;
+  let streamRes = null;
+
+  const srv = await createMockServer({
+    onEvents(req, res) {
+      streamRes = res;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write(
+        sseFrame('ep1:0', 'snapshot', {
+          version: 1,
+          epoch: 'ep1',
+          cursor: 'ep1:0',
+          running: false,
+          omitted: 0,
+          first_turn: '',
+          turns: [],
+        })
+      );
+    },
+    onUploadAttachment(req, res, body, url, buf) {
+      const ct = req.headers['content-type'] || '';
+      const rawName = req.headers['x-filename'] || '';
+      const name = rawName ? decodeURIComponent(rawName) : '';
+      uploads.push({ ct, name, buf });
+      const id = 'img-att-' + ++nextAttID;
+      const isImage = ct.startsWith('image/');
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id,
+          kind: isImage ? 'image' : 'text',
+          media_type: ct.split(';')[0],
+          name,
+          lines: isImage ? 0 : buf.toString('utf8').split('\n').length,
+          bytes: buf.length,
+        })
+      );
+    },
+    onDeleteAttachment(req, res, id) {
+      deletes.push(id);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id }));
+    },
+    onMessage(req, res, body) {
+      messages.push(JSON.parse(body));
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ turn: 'ep1:t1' }));
+    },
+  });
+
+  const sess = await openTrackedPage(browser, srv.url);
+  try {
+    await sess.page.waitForFunction(() => document.getElementById('status').textContent === 'connected');
+    assert.equal(await sess.page.locator('#attach-btn').count(), 1);
+    assert.equal(await sess.page.locator('#attach-btn').isDisabled(), false);
+
+    // 1) Paste an oversized 2400x1200 PNG -> browser resizes to 2000x1000 & converts to WebP!
+    await sess.page.evaluate(async () => {
+      const c = document.createElement('canvas');
+      c.width = 2400;
+      c.height = 1200;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#2277cc';
+      ctx.fillRect(0, 0, 2400, 1200);
+      const pngBlob = await new Promise((r) => c.toBlob(r, 'image/png'));
+      const file = new File([pngBlob], 'big-shot.png', { type: 'image/png' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const ev = new ClipboardEvent('paste', {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.getElementById('prompt-input').dispatchEvent(ev);
+    });
+
+    await sess.page.waitForFunction(
+      () => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 1
+    );
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].ct, 'image/webp', 'Chromium must encode image to image/webp');
+    assert.equal(uploads[0].name, 'big-shot.webp', 'filename extension must update to .webp');
+    assert.equal(uploads[0].buf.slice(0, 4).toString('ascii'), 'RIFF', 'WebP RIFF header');
+    assert.equal(uploads[0].buf.slice(8, 12).toString('ascii'), 'WEBP', 'WebP signature');
+    const pillText = await sess.page.locator('#attachments .attachment-label').first().textContent();
+    assert.match(pillText, /big-shot\.webp/, 'pill shows converted filename');
+    assert.match(pillText, /2000×1000/, 'pill shows resized dimensions 2000x1000');
+
+    // 2) Drag & drop both a small text file (.log) AND a small PNG onto document.
+    const dropState = await sess.page.evaluate(async () => {
+      const c = document.createElement('canvas');
+      c.width = 80;
+      c.height = 40;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#cc4422';
+      ctx.fillRect(0, 0, 80, 40);
+      const pngBlob = await new Promise((r) => c.toBlob(r, 'image/png'));
+
+      const dt = new DataTransfer();
+      dt.items.add(new File(['line1\r\nline2\r\nline3'], 'app.log', { type: 'text/plain' }));
+      dt.items.add(new File([pngBlob], 'tiny.png', { type: 'image/png' }));
+
+      document.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      const hasDragClass = document.body.classList.contains('drag-over');
+      document.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      const clearedDragClass = !document.body.classList.contains('drag-over');
+      return { hasDragClass, clearedDragClass };
+    });
+    assert.equal(dropState.hasDragClass, true, 'dragenter must highlight drop zone');
+    assert.equal(dropState.clearedDragClass, true, 'drop must clear drop zone highlight');
+
+    await sess.page.waitForFunction(
+      () => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 3
+    );
+    assert.equal(uploads.length, 3);
+    const logUpload = uploads.find((u) => u.name === 'app.log');
+    const tinyUpload = uploads.find((u) => u.name === 'tiny.webp');
+    assert.ok(logUpload, 'dropped text file uploaded with X-Filename');
+    assert.match(logUpload.ct, /^text\/plain/);
+    assert.equal(logUpload.buf.toString('utf8'), 'line1\nline2\nline3');
+    assert.ok(tinyUpload, 'dropped PNG converted to tiny.webp');
+    assert.equal(tinyUpload.ct, 'image/webp');
+
+    // 3) File picker (#file-input): SVG goes as text/plain; binary NUL file rejected client-side.
+    await sess.page.locator('#file-input').setInputFiles([
+      {
+        name: 'diagram.svg',
+        mimeType: 'image/svg+xml',
+        buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+      },
+      {
+        name: 'archive.bin',
+        mimeType: 'application/octet-stream',
+        buffer: Buffer.from([0x50, 0x4b, 0x00, 0x04]),
+      },
+    ]);
+    await sess.page.waitForFunction(
+      () => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 4
+    );
+    assert.match(await sess.page.locator('#form-error').textContent(), /unsupported binary file: archive\.bin/);
+    const svgUpload = uploads.find((u) => u.name === 'diagram.svg');
+    assert.ok(svgUpload, 'SVG should upload as text/plain');
+    assert.match(svgUpload.ct, /^text\/plain/);
+
+    // 4) Remove first attachment via X -> calls DELETE; submit remaining 3 attachments.
+    await sess.page.locator('#attachments .attachment').first().locator('.attachment-remove').click();
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment').length === 3);
+    await sess.page.waitForTimeout(50);
+    assert.deepEqual(deletes, ['img-att-1']);
+
+    await sess.page.fill('#prompt-input', 'review these');
+    await sess.page.click('#send-btn');
+    await sess.page.waitForFunction(
+      () =>
+        document.getElementById('prompt-input').value === '' &&
+        document.getElementById('attachments').classList.contains('hidden')
+    );
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].prompt, 'review these');
+    assert.equal(messages[0].attachments.length, 3);
+
+    streamRes.write(sseFrame(`ep1:${++nextSeq}`, 'turnStart', { turn: 'ep1:t1', prompt: 'review these' }));
+    streamRes.write(
+      sseFrame(`ep1:${++nextSeq}`, 'turnEnd', {
+        turn: 'ep1:t1',
+        status: 'ok',
+        in_context: true,
+        usage: { prompt_tokens: 1, completion_tokens: 1, cached_tokens: 0, reasoning_tokens: 0, cost_usd: 0 },
+        session_usage: { prompt_tokens: 1, completion_tokens: 1, cached_tokens: 0, reasoning_tokens: 0, cost_usd: 0 },
+        truncated: false,
+      })
+    );
+    await sess.page.waitForFunction(() => !document.getElementById('send-btn').disabled);
+
+    // Strictly zero console/CSP errors across the entire image/canvas/drag-drop/picker flow!
+    await sess.assertNoErrors();
   } finally {
     await sess.close();
     await srv.close();

@@ -255,20 +255,33 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) (int, strin
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
 	ct := r.Header.Get("Content-Type")
 	mediaType, params, err := mime.ParseMediaType(ct)
-	if err != nil || mediaType != "text/plain" {
-		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain")
+	if err != nil {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain or a supported image (webp, png, jpeg, gif, bmp)")
 		return
 	}
-	if cs := strings.TrimSpace(params["charset"]); cs != "" && !strings.EqualFold(cs, "utf-8") && !strings.EqualFold(cs, "utf8") {
-		writeJSONError(w, http.StatusUnsupportedMediaType, "charset must be utf-8")
+	var maxBody int
+	switch {
+	case mediaType == "text/plain":
+		if cs := strings.TrimSpace(params["charset"]); cs != "" && !strings.EqualFold(cs, "utf-8") && !strings.EqualFold(cs, "utf8") {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "charset must be utf-8")
+			return
+		}
+		maxBody = s.broker.MaxAttachmentBytes()
+	case isSupportedImageMediaType(mediaType):
+		maxBody = s.broker.MaxImageAttachmentBytes()
+	default:
+		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain or a supported image (webp, png, jpeg, gif, bmp)")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, int64(s.broker.MaxAttachmentBytes()))
-	meta, err := s.broker.CreateAttachmentFromReader(r.Context(), r.Body, r.ContentLength)
+
+	r.Body = http.MaxBytesReader(w, r.Body, int64(maxBody))
+	meta, err := s.broker.CreateAttachmentFromReader(r.Context(), r.Body, r.ContentLength, mediaType, r.Header.Get("X-Filename"))
 	if err != nil {
 		switch {
-		case errors.Is(err, ErrEmptyAttachment), errors.Is(err, ErrInvalidAttachment):
+		case errors.Is(err, ErrEmptyAttachment), errors.Is(err, ErrInvalidAttachment), errors.Is(err, ErrInvalidImage):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, ErrUnsupportedMedia):
+			writeJSONError(w, http.StatusUnsupportedMediaType, err.Error())
 		case errors.Is(err, ErrAttachmentTooLarge):
 			writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
 		case errors.Is(err, ErrAttachmentLimit):

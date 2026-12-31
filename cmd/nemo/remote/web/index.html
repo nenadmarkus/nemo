@@ -28,6 +28,8 @@
     <form id="prompt-form">
       <div id="attachments" class="attachments hidden" role="list" aria-label="Attachments"></div>
       <div id="input-pill">
+        <input id="file-input" type="file" multiple class="hidden" aria-hidden="true" tabindex="-1">
+        <button id="attach-btn" type="button" class="attach-btn" title="Attach text or image files" aria-label="Attach files">+</button>
         <textarea id="prompt-input" rows="1" placeholder="Type message"></textarea>
         <div class="actions">
           <button id="send-btn" type="submit">Send</button>

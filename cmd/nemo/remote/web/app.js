@@ -7,7 +7,15 @@
   const PASTE_FILE_LINES = 512;
   const PASTE_FILE_BYTES = 64 * 1024;
   const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+  const MAX_IMAGE_DIM = 2000;
+  const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+  const IMAGE_WEBP_QUALITY = 0.8;
+  const IMAGE_WEBP_FALLBACK_QUALITY = 0.6;
+  const IMAGE_JPEG_QUALITY = 0.85;
+  const IMAGE_JPEG_FALLBACK_QUALITY = 0.65;
+  const RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|ico|tiff?)$/i;
   const utf8Encoder = new TextEncoder();
+  const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
   const statusEl = document.getElementById('status');
   const authBox = document.getElementById('auth-box');
@@ -18,6 +26,8 @@
   const transcriptEl = document.getElementById('transcript');
   const promptForm = document.getElementById('prompt-form');
   const attachmentsEl = document.getElementById('attachments');
+  const fileInput = document.getElementById('file-input');
+  const attachBtn = document.getElementById('attach-btn');
   const promptInput = document.getElementById('prompt-input');
   const sendBtn = document.getElementById('send-btn');
   const cancelBtn = document.getElementById('cancel-btn');
@@ -60,7 +70,112 @@
   }
 
   function hasBlockingAttachments() {
-    return attachments.some((a) => a.status === 'uploading' || a.status === 'failed');
+    return attachments.some(
+      (a) => a.status === 'preparing' || a.status === 'uploading' || a.status === 'failed'
+    );
+  }
+
+  function isRasterImageFile(file) {
+    if (!file) return false;
+    if (file.type) {
+      return file.type.startsWith('image/') && file.type !== 'image/svg+xml';
+    }
+    return RASTER_IMAGE_EXT_RE.test(file.name || '');
+  }
+
+  function replaceExt(name, ext) {
+    const base = (name || 'pasted-image').replace(/\.[^./\\]+$/, '');
+    return (base || 'pasted-image') + '.' + ext;
+  }
+
+  function canvasToBlob(canvas, type, quality) {
+    return new Promise((resolve) => {
+      canvas.toBlob((b) => resolve(b), type, quality);
+    });
+  }
+
+  async function prepareImageForUpload(file) {
+    if (typeof createImageBitmap !== 'function') {
+      throw new Error('browser image decoding is unavailable');
+    }
+    const bitmap = await createImageBitmap(file);
+    const origW = bitmap.width;
+    const origH = bitmap.height;
+    let w = origW;
+    let h = origH;
+    if (w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+      const scale = MAX_IMAGE_DIM / Math.max(w, h);
+      w = Math.max(1, Math.round(w * scale));
+      h = Math.max(1, Math.round(h * scale));
+    }
+
+    // Already a WebP within dimension and size limits: upload without lossy re-encode.
+    if (
+      file.type === 'image/webp' &&
+      origW <= MAX_IMAGE_DIM &&
+      origH <= MAX_IMAGE_DIM &&
+      file.size > 0 &&
+      file.size <= MAX_IMAGE_BYTES
+    ) {
+      bitmap.close();
+      return {
+        blob: file,
+        width: origW,
+        height: origH,
+        mediaType: 'image/webp',
+        name: file.name || 'pasted-image.webp',
+      };
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      bitmap.close();
+      throw new Error('canvas 2d context unavailable');
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+
+    let blob = await canvasToBlob(canvas, 'image/webp', IMAGE_WEBP_QUALITY);
+    if (blob && blob.type === 'image/webp') {
+      if (blob.size > MAX_IMAGE_BYTES) {
+        blob = await canvasToBlob(canvas, 'image/webp', IMAGE_WEBP_FALLBACK_QUALITY);
+      }
+    } else {
+      // Browser does not support WebP canvas encoding; fall back to JPEG.
+      blob = await canvasToBlob(canvas, 'image/jpeg', IMAGE_JPEG_QUALITY);
+      if (blob && blob.size > MAX_IMAGE_BYTES) {
+        blob = await canvasToBlob(canvas, 'image/jpeg', IMAGE_JPEG_FALLBACK_QUALITY);
+      }
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+
+    if (!blob || blob.size === 0) {
+      throw new Error('failed to encode image');
+    }
+    if (blob.size > MAX_IMAGE_BYTES) {
+      throw new Error(
+        'image too large (' +
+          humanBytes(blob.size) +
+          '); maximum image size is ' +
+          humanBytes(MAX_IMAGE_BYTES)
+      );
+    }
+
+    const outType = blob.type === 'image/webp' ? 'image/webp' : 'image/jpeg';
+    const outExt = outType === 'image/webp' ? 'webp' : 'jpg';
+    return {
+      blob,
+      width: w,
+      height: h,
+      mediaType: outType,
+      name: replaceExt(file.name || 'pasted-image', outExt),
+    };
   }
 
   function growInput() {
@@ -246,12 +361,9 @@
   function updateControls() {
     const act = activeTurn();
     running = !!act;
-    sendBtn.disabled =
-      running ||
-      awaitingTurnStart ||
-      protocolError ||
-      !authBox.classList.contains('hidden') ||
-      hasBlockingAttachments();
+    const locked = protocolError || !authBox.classList.contains('hidden');
+    attachBtn.disabled = locked;
+    sendBtn.disabled = running || awaitingTurnStart || locked || hasBlockingAttachments();
     if (act) {
       cancelBtn.classList.remove('hidden');
     } else {
@@ -271,7 +383,7 @@
     const idx = attachments.indexOf(att);
     if (idx === -1) return;
     att.removed = true;
-    att.text = null;
+    att.body = null;
     attachments.splice(idx, 1);
     if (att.abort) {
       att.abort.abort();
@@ -284,6 +396,24 @@
     renderAttachments();
   }
 
+  function attachmentLabel(att) {
+    const title = att.name || 'paste #' + att.localId;
+    if (att.status === 'preparing') {
+      return title + ' · converting…';
+    }
+    let detail;
+    if (att.kind === 'image') {
+      const dims = att.width && att.height ? att.width + '×' + att.height + ', ' : '';
+      detail = dims + humanBytes(att.bytes);
+    } else {
+      detail = att.lines + ' lines, ' + humanBytes(att.bytes);
+    }
+    let text = title + ' · ' + detail;
+    if (att.status === 'uploading') text += ' (uploading…)';
+    else if (att.status === 'failed') text += ' (failed)';
+    return text;
+  }
+
   function renderAttachments() {
     if (attachments.length === 0) {
       attachmentsEl.classList.add('hidden');
@@ -294,30 +424,28 @@
     const frag = document.createDocumentFragment();
     for (const att of attachments) {
       let cls = 'attachment';
-      if (att.status === 'uploading') cls += ' attachment-uploading';
+      if (att.status === 'preparing' || att.status === 'uploading') cls += ' attachment-uploading';
       else if (att.status === 'failed') cls += ' attachment-failed';
       const pill = el('span', cls);
       pill.setAttribute('role', 'listitem');
       pill.dataset.localId = String(att.localId);
+      pill.dataset.kind = att.kind || 'text';
       if (att.id) pill.dataset.id = att.id;
 
-      let text =
-        'paste #' + att.localId + ' · ' + att.lines + ' lines, ' + humanBytes(att.bytes);
-      if (att.status === 'uploading') text += ' (uploading…)';
-      else if (att.status === 'failed') text += ' (failed)';
-      pill.appendChild(el('span', 'attachment-label', text));
+      pill.appendChild(el('span', 'attachment-label', attachmentLabel(att)));
 
-      if (att.status === 'failed' && att.text !== null) {
+      const title = att.name || 'paste #' + att.localId;
+      if (att.status === 'failed' && att.body !== null) {
         const retryBtn = el('button', 'attachment-retry', 'Retry');
         retryBtn.type = 'button';
-        retryBtn.setAttribute('aria-label', 'Retry uploading paste #' + att.localId);
+        retryBtn.setAttribute('aria-label', 'Retry uploading ' + title);
         retryBtn.addEventListener('click', () => startAttachmentUpload(att));
         pill.appendChild(retryBtn);
       }
 
       const btn = el('button', 'attachment-remove', '×');
       btn.type = 'button';
-      btn.setAttribute('aria-label', 'Remove paste #' + att.localId);
+      btn.setAttribute('aria-label', 'Remove ' + title);
       btn.title = 'Remove attachment';
       btn.addEventListener('click', () => removeAttachment(att));
       pill.appendChild(btn);
@@ -330,7 +458,7 @@
   }
 
   async function startAttachmentUpload(att) {
-    if (att.removed || att.text === null) return;
+    if (att.removed || att.body === null) return;
     showFormError('');
     const ctrl = new AbortController();
     att.status = 'uploading';
@@ -339,10 +467,14 @@
     renderAttachments();
 
     try {
+      const headers = { 'Content-Type': att.contentType };
+      if (att.name) {
+        headers['X-Filename'] = encodeURIComponent(att.name);
+      }
       const resp = await fetch('/attachments', {
         method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }),
-        body: att.text,
+        headers: authHeaders(headers),
+        body: att.body,
         signal: ctrl.signal,
       });
       att.abort = null;
@@ -363,9 +495,9 @@
           if (j && j.error) msg = j.error;
         } catch (_) {}
         if (!att.removed) {
-          if (resp.status === 413) {
-            // Permanently too large for server; drop pill and report error.
-            att.text = null;
+          if (resp.status === 413 || resp.status === 415 || resp.status === 400) {
+            // Permanent client/media error; drop pill and report error.
+            att.body = null;
             const idx = attachments.indexOf(att);
             if (idx !== -1) attachments.splice(idx, 1);
           } else {
@@ -383,10 +515,11 @@
         return;
       }
       att.id = data.id;
-      att.lines = data.lines;
-      att.bytes = data.bytes;
+      if (typeof data.lines === 'number' && data.lines > 0) att.lines = data.lines;
+      if (typeof data.bytes === 'number') att.bytes = data.bytes;
+      if (data.media_type) att.contentType = data.media_type;
       att.epoch = epoch || uploadEpoch;
-      att.text = null;
+      att.body = null;
       att.status = 'ready';
       renderAttachments();
     } catch (err) {
@@ -398,10 +531,11 @@
     }
   }
 
-  function queuePasteAttachment(text, lines, bytes) {
+  function queuePasteAttachment(text, lines, bytes, name) {
     if (bytes > MAX_ATTACHMENT_BYTES) {
       showFormError(
-        'paste too large (' +
+        (name ? name + ' is too large' : 'paste too large') +
+          ' (' +
           humanBytes(bytes) +
           '); maximum attachment size is ' +
           humanBytes(MAX_ATTACHMENT_BYTES)
@@ -411,16 +545,110 @@
     const att = {
       localId: ++nextAttachmentNum,
       id: null,
+      kind: 'text',
+      contentType: 'text/plain; charset=utf-8',
+      name: name || '',
       epoch: '',
-      text,
+      body: text,
       lines,
       bytes,
+      width: 0,
+      height: 0,
       status: 'uploading',
       removed: false,
       abort: null,
     };
     attachments.push(att);
     startAttachmentUpload(att);
+  }
+
+  async function queueImageAttachment(file) {
+    showFormError('');
+    const att = {
+      localId: ++nextAttachmentNum,
+      id: null,
+      kind: 'image',
+      contentType: file.type || 'image/webp',
+      name: file.name || 'pasted-image',
+      epoch: '',
+      body: null,
+      lines: 0,
+      bytes: file.size || 0,
+      width: 0,
+      height: 0,
+      status: 'preparing',
+      removed: false,
+      abort: null,
+    };
+    attachments.push(att);
+    renderAttachments();
+
+    try {
+      const prepared = await prepareImageForUpload(file);
+      if (att.removed) return;
+      att.body = prepared.blob;
+      att.contentType = prepared.mediaType;
+      att.name = prepared.name;
+      att.width = prepared.width;
+      att.height = prepared.height;
+      att.bytes = prepared.blob.size;
+      startAttachmentUpload(att);
+    } catch (err) {
+      if (att.removed) return;
+      const idx = attachments.indexOf(att);
+      if (idx !== -1) attachments.splice(idx, 1);
+      renderAttachments();
+      showFormError('image error: ' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function queueTextFileAttachment(file) {
+    const label = file.name || 'file';
+    if (file.size === 0) {
+      showFormError('file is empty: ' + label);
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      showFormError(
+        label +
+          ' is too large (' +
+          humanBytes(file.size) +
+          '); maximum attachment size is ' +
+          humanBytes(MAX_ATTACHMENT_BYTES)
+      );
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const rawBytes = new Uint8Array(buf);
+      if (rawBytes.includes(0)) {
+        showFormError('unsupported binary file: ' + label + ' (only UTF-8 text and image files are supported)');
+        return;
+      }
+      let decoded;
+      try {
+        decoded = utf8FatalDecoder.decode(rawBytes);
+      } catch (_) {
+        showFormError('unsupported binary file: ' + label + ' (only UTF-8 text and image files are supported)');
+        return;
+      }
+      const text = decoded.replace(/\r\n?/g, '\n');
+      queuePasteAttachment(text, countLines(text), utf8ByteLength(text), file.name || '');
+    } catch (err) {
+      showFormError('failed to read file ' + label + ': ' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  function handleFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    if (protocolError || !authBox.classList.contains('hidden')) return;
+    for (const file of Array.from(fileList)) {
+      if (isRasterImageFile(file)) {
+        queueImageAttachment(file);
+      } else {
+        queueTextFileAttachment(file);
+      }
+    }
   }
 
   function findTurn(id) {
@@ -763,11 +991,58 @@
 
   promptInput.addEventListener('input', growInput);
 
-  promptInput.addEventListener('paste', (e) => {
+  attachBtn.addEventListener('click', () => {
+    if (!attachBtn.disabled) fileInput.click();
+  });
+
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files && fileInput.files.length > 0) {
+      handleFiles(fileInput.files);
+    }
+    fileInput.value = '';
+  });
+
+  function extractClipboardFiles(cd) {
+    if (!cd) return [];
+    const files = [];
+    if (cd.items && cd.items.length > 0) {
+      for (const item of Array.from(cd.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length === 0 && cd.files && cd.files.length > 0) {
+      files.push(...Array.from(cd.files));
+    }
+    return files;
+  }
+
+  document.addEventListener('paste', (e) => {
+    if (protocolError || !authBox.classList.contains('hidden')) return;
+    if (e.target === tokenInput) return;
     const cd = e.clipboardData;
     if (!cd) return;
+
+    const files = extractClipboardFiles(cd);
+    const imageFiles = files.filter(isRasterImageFile);
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      handleFiles(imageFiles);
+      return;
+    }
+
+    if (e.target !== promptInput) return;
+
     const raw = cd.getData('text/plain');
-    if (!raw) return;
+    if (!raw) {
+      if (files.length > 0) {
+        e.preventDefault();
+        handleFiles(files);
+      }
+      return;
+    }
     const text = raw.replace(/\r\n?/g, '\n');
     const lines = countLines(text);
     const bytes = utf8ByteLength(text);
@@ -775,7 +1050,47 @@
       return;
     }
     e.preventDefault();
-    queuePasteAttachment(text, lines, bytes);
+    queuePasteAttachment(text, lines, bytes, '');
+  });
+
+  function hasDraggedFiles(dt) {
+    return !!(dt && dt.types && Array.from(dt.types).includes('Files'));
+  }
+
+  let dragDepth = 0;
+  document.addEventListener('dragenter', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (protocolError || !authBox.classList.contains('hidden')) return;
+    dragDepth++;
+    document.body.classList.add('drag-over');
+  });
+
+  document.addEventListener('dragover', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect =
+        protocolError || !authBox.classList.contains('hidden') ? 'none' : 'copy';
+    }
+  });
+
+  document.addEventListener('dragleave', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      document.body.classList.remove('drag-over');
+    }
+  });
+
+  document.addEventListener('drop', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    document.body.classList.remove('drag-over');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFiles(e.dataTransfer.files);
+    }
   });
 
   // Mobile visualViewport pinning: keep shell height synced to visible

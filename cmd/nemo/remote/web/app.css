@@ -183,6 +183,35 @@ body {
   border-top: 1px solid var(--border);
 }
 
+body.drag-over .composer {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+
+.attach-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 0.55rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 1.2rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.attach-btn:hover:not(:disabled),
+.attach-btn:focus-visible:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 .attachments {
   display: flex;
   flex-wrap: wrap;
@@ -363,5 +392,15 @@ button.danger { background: var(--err); }
   #input-pill button {
     border-radius: 18px;
     padding: 0.45rem 0.85rem;
+  }
+
+  #input-pill .attach-btn {
+    border-radius: 50%;
+    padding: 0;
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
+    background: transparent;
   }
 }

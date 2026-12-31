@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -54,7 +57,7 @@ func (b *blockingReader) Read(p []byte) (int, error) {
 }
 
 func TestAttachmentStoreLifecycleAndQuotas(t *testing.T) {
-	store := newAttachmentStore(1024, 2, 1500, 4096, 2, time.Minute)
+	store := newAttachmentStore(1024, 512, 2, 1500, 4096, 2, time.Minute)
 	defer store.close()
 
 	// Validation errors.
@@ -172,12 +175,12 @@ func TestAttachmentStoreLifecycleAndQuotas(t *testing.T) {
 }
 
 func TestAttachmentStreamingUTF8Boundaries(t *testing.T) {
-	store := newAttachmentStore(4096, 16, 16384, 16384, 16, time.Minute)
+	store := newAttachmentStore(4096, 4096, 16, 16384, 16384, 16, time.Minute)
 	defer store.close()
 
 	valid := []byte("ascii\né\n中\n🚀\n\ufffd\nend")
 	for _, chunkSize := range []int{1, 2, 3, 4, 5, 7} {
-		meta, err := store.createFromReader(context.Background(), &chunkReader{data: valid, chunkSize: chunkSize}, -1)
+		meta, err := store.createFromReader(context.Background(), &chunkReader{data: valid, chunkSize: chunkSize}, -1, "text/plain", "")
 		if err != nil {
 			t.Fatalf("chunkSize=%d: unexpected err %v", chunkSize, err)
 		}
@@ -207,7 +210,7 @@ func TestAttachmentStreamingUTF8Boundaries(t *testing.T) {
 	}
 	for _, tc := range invalidCases {
 		for _, chunkSize := range []int{1, 2, 3} {
-			if _, err := store.createFromReader(context.Background(), &chunkReader{data: tc.data, chunkSize: chunkSize}, -1); !errors.Is(err, ErrInvalidAttachment) {
+			if _, err := store.createFromReader(context.Background(), &chunkReader{data: tc.data, chunkSize: chunkSize}, -1, "text/plain", ""); !errors.Is(err, ErrInvalidAttachment) {
 				t.Fatalf("%s (chunk=%d): got %v, want ErrInvalidAttachment", tc.name, chunkSize, err)
 			}
 		}
@@ -224,7 +227,7 @@ func TestAttachmentStreamingUTF8Boundaries(t *testing.T) {
 
 func TestAttachmentRetainedBytesPruning(t *testing.T) {
 	// Retained cap is 100 bytes; pending cap is larger so uploads succeed.
-	store := newAttachmentStore(1024, 16, 4096, 100, 16, time.Minute)
+	store := newAttachmentStore(1024, 1024, 16, 4096, 100, 16, time.Minute)
 	defer store.close()
 
 	uploadAndConsume := func(size int) string {
@@ -260,7 +263,7 @@ func TestAttachmentRetainedBytesPruning(t *testing.T) {
 }
 
 func TestAttachmentUploadContextCancelCleansUpFile(t *testing.T) {
-	store := newAttachmentStore(4096, 4, 8192, 8192, 4, time.Minute)
+	store := newAttachmentStore(4096, 4096, 4, 8192, 8192, 4, time.Minute)
 	defer store.close()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -272,7 +275,7 @@ func TestAttachmentUploadContextCancelCleansUpFile(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := store.createFromReader(ctx, br, -1)
+		_, err := store.createFromReader(ctx, br, -1, "text/plain", "")
 		errCh <- err
 	}()
 
@@ -713,7 +716,7 @@ func TestServerAttachmentsHTTPFlowAndSecurity(t *testing.T) {
 }
 
 func TestAttachmentStoreConcurrentRace(t *testing.T) {
-	store := newAttachmentStore(1024, 64, 64<<10, 64<<10, 16, time.Second)
+	store := newAttachmentStore(1024, 1024, 64, 64<<10, 64<<10, 16, time.Second)
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -735,4 +738,160 @@ func TestAttachmentStoreConcurrentRace(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	store.close()
 	wg.Wait()
+}
+
+func makeTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: 0x33, G: 0x99, B: 0xcc, A: 0xff})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestServerImageAndNamedAttachments(t *testing.T) {
+	doneCh := make(chan string, 4)
+	runner := funcRunner{fn: func(
+		ctx context.Context, s *nemo.Session, msg string,
+		onR, onC, onS func(string),
+		onTS func(string, string, string),
+		onTE func(string, string, string, bool, string),
+	) error {
+		doneCh <- msg
+		return nil
+	}}
+
+	tok := "img-tok"
+	srv, err := NewServer(runner, ServerOptions{
+		Token: tok,
+		Broker: BrokerOptions{
+			MaxImageAttachmentBytes: 2048,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Broker().Shutdown(time.Second, 0)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doUpload := func(body []byte, ct, filename string) *http.Response {
+		req, err := http.NewRequest("POST", ts.URL+"/attachments", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", ct)
+		if filename != "" {
+			req.Header.Set("X-Filename", filename)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Unsupported SVG image type -> 415.
+	rSVG := doUpload([]byte("<svg></svg>"), "image/svg+xml", "icon.svg")
+	rSVG.Body.Close()
+	if rSVG.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("svg as image: got %d, want 415", rSVG.StatusCode)
+	}
+
+	// Spoofed image bytes -> 400.
+	rFake := doUpload([]byte("definitely not an image"), "image/png", "fake.png")
+	rFake.Body.Close()
+	if rFake.StatusCode != http.StatusBadRequest {
+		t.Fatalf("spoofed png: got %d, want 400", rFake.StatusCode)
+	}
+
+	// Oversized image (> MaxImageAttachmentBytes = 2048) -> 413.
+	pngBytes := makeTestPNG(t, 4, 4)
+	bigPNG := append(append([]byte(nil), pngBytes...), bytes.Repeat([]byte{0}, 2050)...)
+	rBig := doUpload(bigPNG, "image/png", "huge.png")
+	rBig.Body.Close()
+	if rBig.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized image: got %d, want 413", rBig.StatusCode)
+	}
+
+	// Valid PNG with adversarial X-Filename -> sanitized display name, safe server path.
+	rImg := doUpload(pngBytes, "image/png", "../../secret/my%20shot%5B1%5D.png")
+	if rImg.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(rImg.Body)
+		rImg.Body.Close()
+		t.Fatalf("valid png upload: got %d %s, want 201", rImg.StatusCode, b)
+	}
+	var imgMeta AttachmentMeta
+	if err := json.NewDecoder(rImg.Body).Decode(&imgMeta); err != nil {
+		rImg.Body.Close()
+		t.Fatal(err)
+	}
+	rImg.Body.Close()
+	if imgMeta.Kind != AttachmentKindImage || imgMeta.MediaType != "image/png" || imgMeta.Bytes != len(pngBytes) {
+		t.Fatalf("unexpected imgMeta: %+v", imgMeta)
+	}
+	if imgMeta.Name != "my shot1.png" {
+		t.Fatalf("sanitized name = %q, want %q", imgMeta.Name, "my shot1.png")
+	}
+
+	// Named text file upload.
+	rTxt := doUpload([]byte("line1\nline2"), "text/plain; charset=utf-8", "logs/app.log")
+	if rTxt.StatusCode != http.StatusCreated {
+		rTxt.Body.Close()
+		t.Fatalf("named text upload: got %d", rTxt.StatusCode)
+	}
+	var txtMeta AttachmentMeta
+	_ = json.NewDecoder(rTxt.Body).Decode(&txtMeta)
+	rTxt.Body.Close()
+	if txtMeta.Kind != AttachmentKindText || txtMeta.Name != "app.log" || txtMeta.Lines != 2 {
+		t.Fatalf("unexpected txtMeta: %+v", txtMeta)
+	}
+
+	// Submit both attachments together and verify markers + readability via nemo.NewReadTool!
+	msgBody, _ := json.Marshal(map[string]any{
+		"prompt":      "inspect these",
+		"attachments": []string{imgMeta.ID, txtMeta.ID},
+	})
+	req, _ := http.NewRequest("POST", ts.URL+"/message", bytes.NewReader(msgBody))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	rMsg, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rMsg.Body.Close()
+	if rMsg.StatusCode != http.StatusAccepted {
+		t.Fatalf("submit message: got %d, want 202", rMsg.StatusCode)
+	}
+
+	prompt := <-doneCh
+	if !strings.Contains(prompt, `[attached image "my shot1.png" saved to `) || !strings.Contains(prompt, `(image/png,`) {
+		t.Fatalf("missing image marker in prompt: %q", prompt)
+	}
+	if !strings.Contains(prompt, `[attached file "app.log" saved to `) || !strings.Contains(prompt, `(2 lines, 11 bytes)`) {
+		t.Fatalf("missing named file marker in prompt: %q", prompt)
+	}
+
+	// Verify the saved image path is actually readable by nemo's read tool.
+	idx := strings.Index(prompt, "saved to ")
+	rest := prompt[idx+len("saved to "):]
+	imgPath := rest[:strings.IndexByte(rest, ' ')]
+	var attachedURLs []string
+	readTool := nemo.NewReadTool(nemo.DefaultImageURL)
+	toolCtx := nemo.WithAttachments(context.Background(), func(u string) { attachedURLs = append(attachedURLs, u) })
+	out, err := readTool.Handler(toolCtx, map[string]any{"path": imgPath})
+	if err != nil {
+		t.Fatalf("read tool on uploaded image: %v", err)
+	}
+	if !strings.Contains(out, "image/png") || len(attachedURLs) != 1 || !strings.HasPrefix(attachedURLs[0], "data:image/png;base64,") {
+		t.Fatalf("unexpected read tool result: out=%q urls=%d", out, len(attachedURLs))
+	}
 }

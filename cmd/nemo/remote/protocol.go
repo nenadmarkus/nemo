@@ -39,13 +39,18 @@ const (
 
 	MaxRequestBodyBytes = 1 << 20
 
-	// Uploaded text attachment budgets.
+	// Uploaded attachment budgets.
 	MaxAttachmentBytes         = 16 << 20
+	MaxImageAttachmentBytes    = 4 << 20
 	MaxPendingAttachments      = 32
 	MaxPendingAttachmentBytes  = 64 << 20
 	MaxRetainedAttachmentBytes = 128 << 20
 	MaxTurnAttachments         = 16
 	DefaultAttachmentTTL       = 30 * time.Minute
+
+	// Attachment kinds.
+	AttachmentKindText  = "text"
+	AttachmentKindImage = "image"
 
 	// Markers (fixed strings counted inside caps/reserves).
 	TruncationMarker    = " [truncated]"

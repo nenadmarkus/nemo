@@ -50,6 +50,7 @@ type BrokerOptions struct {
 	MaxClientBytes             int
 	MaxClientEvents            int
 	MaxAttachmentBytes         int
+	MaxImageAttachmentBytes    int
 	MaxPendingAttachments      int
 	MaxPendingAttachmentBytes  int
 	MaxRetainedAttachmentBytes int
@@ -146,6 +147,7 @@ func NewBroker(runner Runner, opts BrokerOptions) (*Broker, error) {
 		epoch:   hex.EncodeToString(epochBytes[:]),
 		attachments: newAttachmentStore(
 			orDefaultInt(opts.MaxAttachmentBytes, MaxAttachmentBytes),
+			orDefaultInt(opts.MaxImageAttachmentBytes, MaxImageAttachmentBytes),
 			orDefaultInt(opts.MaxPendingAttachments, MaxPendingAttachments),
 			orDefaultInt(opts.MaxPendingAttachmentBytes, MaxPendingAttachmentBytes),
 			orDefaultInt(opts.MaxRetainedAttachmentBytes, MaxRetainedAttachmentBytes),
@@ -246,8 +248,11 @@ func (b *Broker) enqueueCallback(fn func()) {
 	}
 }
 
-// MaxAttachmentBytes returns the configured per-attachment byte limit.
+// MaxAttachmentBytes returns the configured per-text-attachment byte limit.
 func (b *Broker) MaxAttachmentBytes() int { return b.attachments.maxBytes }
+
+// MaxImageAttachmentBytes returns the configured per-image-attachment byte limit.
+func (b *Broker) MaxImageAttachmentBytes() int { return b.attachments.maxImageBytes }
 
 // CreateAttachment persists a pending UTF-8 text attachment for later use in a
 // turn. Unused attachments expire automatically after AttachmentTTL or when
@@ -256,10 +261,10 @@ func (b *Broker) CreateAttachment(data []byte) (AttachmentMeta, error) {
 	return b.attachments.create(data)
 }
 
-// CreateAttachmentFromReader streams a pending UTF-8 text attachment from r
+// CreateAttachmentFromReader streams a pending text or image attachment from r
 // directly to disk while enforcing per-attachment and pending-storage limits.
-func (b *Broker) CreateAttachmentFromReader(ctx context.Context, r io.Reader, contentLength int64) (AttachmentMeta, error) {
-	return b.attachments.createFromReader(ctx, r, contentLength)
+func (b *Broker) CreateAttachmentFromReader(ctx context.Context, r io.Reader, contentLength int64, mediaType, name string) (AttachmentMeta, error) {
+	return b.attachments.createFromReader(ctx, r, contentLength, mediaType, name)
 }
 
 // DeleteAttachment removes a pending (unconsumed) attachment and its temp file.

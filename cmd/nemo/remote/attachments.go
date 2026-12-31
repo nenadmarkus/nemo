@@ -9,13 +9,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"nemo"
 	"nemo/cmd/nemo/internal/pastemarker"
 )
 
@@ -23,6 +27,8 @@ import (
 var (
 	ErrEmptyAttachment     = errors.New("attachment is empty")
 	ErrInvalidAttachment   = errors.New("attachment must be valid UTF-8")
+	ErrInvalidImage        = errors.New("attachment is not a supported image (webp, png, jpeg, gif, bmp)")
+	ErrUnsupportedMedia    = errors.New("unsupported attachment media type")
 	ErrAttachmentTooLarge  = errors.New("attachment too large")
 	ErrAttachmentLimit     = errors.New("pending attachment limit reached")
 	ErrAttachmentNotFound  = errors.New("attachment not found or expired")
@@ -32,28 +38,48 @@ var (
 
 const attachmentStreamChunkBytes = 32 << 10
 
+var supportedImageExts = map[string]string{
+	"image/webp": "webp",
+	"image/png":  "png",
+	"image/jpeg": "jpg",
+	"image/gif":  "gif",
+	"image/bmp":  "bmp",
+}
+
+func isSupportedImageMediaType(mt string) bool {
+	_, ok := supportedImageExts[mt]
+	return ok
+}
+
 // AttachmentMeta is the wire representation returned by POST /attachments.
 type AttachmentMeta struct {
-	ID    string `json:"id"`
-	Lines int    `json:"lines"`
-	Bytes int    `json:"bytes"`
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	MediaType string `json:"media_type"`
+	Name      string `json:"name,omitempty"`
+	Lines     int    `json:"lines,omitempty"`
+	Bytes     int    `json:"bytes"`
 }
 
 type storedAttachment struct {
 	id        string
+	kind      string
+	mediaType string
+	name      string
 	path      string
 	lines     int
 	bytes     int
 	createdAt time.Time
 }
 
-// attachmentStore owns uploaded text attachments for one Broker. Pending
-// attachments live on disk in a private temp directory until deleted, expired
-// by TTL, or consumed by a submitted turn. Consumed files remain readable up
-// to maxRetainedBytes (pruning the oldest consumed files first, never the
-// current turn's batch), and the whole directory is removed on close.
+// attachmentStore owns uploaded text and image attachments for one Broker.
+// Pending attachments live on disk in a private temp directory until deleted,
+// expired by TTL, or consumed by a submitted turn. Consumed files remain
+// readable up to maxRetainedBytes (pruning the oldest consumed files first,
+// never the current turn's batch), and the whole directory is removed on close.
 type attachmentStore struct {
 	maxBytes         int
+	maxImageBytes    int
 	maxPending       int
 	maxPendingBytes  int
 	maxRetainedBytes int
@@ -74,9 +100,10 @@ type attachmentStore struct {
 	inFlightWg    sync.WaitGroup
 }
 
-func newAttachmentStore(maxBytes, maxPending, maxPendingBytes, maxRetainedBytes, maxPerTurn int, ttl time.Duration) *attachmentStore {
+func newAttachmentStore(maxBytes, maxImageBytes, maxPending, maxPendingBytes, maxRetainedBytes, maxPerTurn int, ttl time.Duration) *attachmentStore {
 	return &attachmentStore{
 		maxBytes:         maxBytes,
+		maxImageBytes:    maxImageBytes,
 		maxPending:       maxPending,
 		maxPendingBytes:  maxPendingBytes,
 		maxRetainedBytes: maxRetainedBytes,
@@ -88,19 +115,39 @@ func newAttachmentStore(maxBytes, maxPending, maxPendingBytes, maxRetainedBytes,
 }
 
 func (s *attachmentStore) create(data []byte) (AttachmentMeta, error) {
-	return s.createFromReader(context.Background(), bytes.NewReader(data), int64(len(data)))
+	return s.createFromReader(context.Background(), bytes.NewReader(data), int64(len(data)), "text/plain", "")
 }
 
-// createFromReader streams UTF-8 text from r directly into a temp file while
-// validating UTF-8 incrementally and enforcing per-file and aggregate pending
-// quotas. contentLength <= 0 indicates an unknown length (e.g. chunked body).
-func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, contentLength int64) (AttachmentMeta, error) {
+// createFromReader streams a UTF-8 text or raster image attachment from r
+// directly into a temp file while validating content incrementally and
+// enforcing per-attachment and aggregate pending quotas.
+// contentLength <= 0 indicates an unknown length (e.g. chunked body).
+func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, contentLength int64, mediaType, rawName string) (AttachmentMeta, error) {
+	kind := AttachmentKindText
+	maxSize := s.maxBytes
+	fileExt := "txt"
+	filePrefix := "paste"
+
+	switch {
+	case mediaType == "" || mediaType == "text/plain":
+		mediaType = "text/plain"
+	case isSupportedImageMediaType(mediaType):
+		kind = AttachmentKindImage
+		maxSize = s.maxImageBytes
+		fileExt = supportedImageExts[mediaType]
+		filePrefix = "image"
+	default:
+		return AttachmentMeta{}, ErrUnsupportedMedia
+	}
+
 	if contentLength == 0 {
 		return AttachmentMeta{}, ErrEmptyAttachment
 	}
-	if contentLength > int64(s.maxBytes) {
+	if contentLength > int64(maxSize) {
 		return AttachmentMeta{}, ErrAttachmentTooLarge
 	}
+
+	name := sanitizeAttachmentName(rawName)
 
 	var idBytes [16]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
@@ -146,7 +193,7 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 		s.dir = dir
 	}
 	s.nextSeq++
-	path := filepath.Join(s.dir, fmt.Sprintf("paste-%d.txt", s.nextSeq))
+	filePath := filepath.Join(s.dir, fmt.Sprintf("%s-%d.%s", filePrefix, s.nextSeq, fileExt))
 	s.inFlight++
 	s.inFlightBytes += preReserve
 	s.inFlightWg.Add(1)
@@ -158,7 +205,7 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 	committed := false
 	defer func() {
 		if !committed {
-			_ = os.Remove(path)
+			_ = os.Remove(filePath)
 			s.mu.Lock()
 			s.inFlight--
 			s.inFlightBytes -= reserved
@@ -167,18 +214,22 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 		}
 	}()
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return AttachmentMeta{}, err
 	}
 
 	var (
-		buf       = make([]byte, attachmentStreamChunkBytes)
-		carry     [utf8.UTFMax]byte
-		carryLen  int
-		total     int
-		newlines  int
-		streamErr error
+		buf           = make([]byte, attachmentStreamChunkBytes)
+		carry         [utf8.UTFMax]byte
+		carryLen      int
+		head          [512]byte
+		headLen       int
+		imageVerified bool
+		sniffedMedia  string
+		total         int
+		newlines      int
+		streamErr     error
 	)
 
 	for {
@@ -188,7 +239,7 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 		}
 		n, readErr := r.Read(buf)
 		if n > 0 {
-			if total+n > s.maxBytes {
+			if total+n > maxSize {
 				streamErr = ErrAttachmentTooLarge
 				break
 			}
@@ -211,18 +262,31 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 			}
 
 			chunk := buf[:n]
-			nextCarry, ok := validateUTF8Chunk(carry[:carryLen], chunk)
-			if !ok {
-				streamErr = ErrInvalidAttachment
-				break
+			if kind == AttachmentKindText {
+				nextCarry, ok := validateUTF8Chunk(carry[:carryLen], chunk)
+				if !ok {
+					streamErr = ErrInvalidAttachment
+					break
+				}
+				carryLen = copy(carry[:], nextCarry)
+				newlines += bytes.Count(chunk, []byte{'\n'})
+			} else if !imageVerified {
+				copied := copy(head[headLen:], chunk)
+				headLen += copied
+				if headLen >= len(head) {
+					sniffedMedia = nemo.SniffImage(head[:headLen])
+					if sniffedMedia == "" {
+						streamErr = ErrInvalidImage
+						break
+					}
+					imageVerified = true
+				}
 			}
-			carryLen = copy(carry[:], nextCarry)
 
 			if _, wErr := f.Write(chunk); wErr != nil {
 				streamErr = wErr
 				break
 			}
-			newlines += bytes.Count(chunk, []byte{'\n'})
 			total += n
 		}
 		if readErr != nil {
@@ -252,11 +316,22 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 	if total == 0 {
 		return AttachmentMeta{}, ErrEmptyAttachment
 	}
-	if carryLen > 0 {
-		return AttachmentMeta{}, ErrInvalidAttachment
-	}
 
-	lines := newlines + 1
+	lines := 0
+	if kind == AttachmentKindText {
+		if carryLen > 0 {
+			return AttachmentMeta{}, ErrInvalidAttachment
+		}
+		lines = newlines + 1
+	} else {
+		if !imageVerified {
+			sniffedMedia = nemo.SniffImage(head[:headLen])
+			if sniffedMedia == "" {
+				return AttachmentMeta{}, ErrInvalidImage
+			}
+		}
+		mediaType = sniffedMedia
+	}
 
 	s.mu.Lock()
 	if s.closed {
@@ -271,7 +346,10 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 	s.inFlightBytes -= reserved
 	s.pending[id] = &storedAttachment{
 		id:        id,
-		path:      path,
+		kind:      kind,
+		mediaType: mediaType,
+		name:      name,
+		path:      filePath,
 		lines:     lines,
 		bytes:     total,
 		createdAt: s.now(),
@@ -282,10 +360,49 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 	s.inFlightWg.Done()
 
 	return AttachmentMeta{
-		ID:    id,
-		Lines: lines,
-		Bytes: total,
+		ID:        id,
+		Kind:      kind,
+		MediaType: mediaType,
+		Name:      name,
+		Lines:     lines,
+		Bytes:     total,
 	}, nil
+}
+
+// sanitizeAttachmentName extracts a safe display basename from an optional
+// client-provided filename (used only for metadata/prompt markers, never in
+// filesystem paths).
+func sanitizeAttachmentName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		raw = unescaped
+	}
+	// Strip both POSIX and Windows directory prefixes.
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	raw = path.Base(raw)
+	if raw == "." || raw == ".." || raw == "/" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '"' || r == '[' || r == ']' || r == '/' || r == '\\' {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count >= 64 {
+			break
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "." || out == ".." {
+		return ""
+	}
+	return out
 }
 
 // validateUTF8Chunk validates carry+chunk as UTF-8, returning any trailing
@@ -352,11 +469,11 @@ func (s *attachmentStore) delete(id string) error {
 	}
 	delete(s.pending, id)
 	s.pendingBytes -= att.bytes
-	path := att.path
+	filePath := att.path
 	s.mu.Unlock()
 
 	removeFiles(expired)
-	_ = os.Remove(path)
+	_ = os.Remove(filePath)
 	return nil
 }
 
@@ -488,7 +605,22 @@ func formatPromptWithAttachments(prompt string, atts []storedAttachment) string 
 	}
 	markers := make([]string, len(atts))
 	for i, a := range atts {
-		markers[i] = pastemarker.Format(a.path, a.lines, a.bytes)
+		if a.kind == AttachmentKindImage {
+			if a.name != "" {
+				markers[i] = fmt.Sprintf("[attached image %q saved to %s (%s, %d bytes); read it with the read tool]",
+					a.name, a.path, a.mediaType, a.bytes)
+			} else {
+				markers[i] = fmt.Sprintf("[attached image saved to %s (%s, %d bytes); read it with the read tool]",
+					a.path, a.mediaType, a.bytes)
+			}
+			continue
+		}
+		if a.name != "" {
+			markers[i] = fmt.Sprintf("[attached file %q saved to %s (%d lines, %d bytes); read it with the read tool]",
+				a.name, a.path, a.lines, a.bytes)
+		} else {
+			markers[i] = pastemarker.Format(a.path, a.lines, a.bytes)
+		}
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return strings.Join(markers, "\n")
