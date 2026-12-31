@@ -894,4 +894,74 @@ func TestServerImageAndNamedAttachments(t *testing.T) {
 	if !strings.Contains(out, "image/png") || len(attachedURLs) != 1 || !strings.HasPrefix(attachedURLs[0], "data:image/png;base64,") {
 		t.Fatalf("unexpected read tool result: out=%q urls=%d", out, len(attachedURLs))
 	}
+
+	// Binary/document uploads: PDF (with CRLF preserved), XLSX, and direct application/pdf.
+	pdfBytes := []byte("%PDF-1.7\r\n1 0 obj\r\n<<>>\r\nendobj\r\n\x00\x01%%EOF\r\n")
+	rPDF := doUpload(pdfBytes, "application/octet-stream", "chat-article.pdf")
+	if rPDF.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(rPDF.Body)
+		rPDF.Body.Close()
+		t.Fatalf("pdf upload: got %d %s, want 201", rPDF.StatusCode, b)
+	}
+	var pdfMeta AttachmentMeta
+	_ = json.NewDecoder(rPDF.Body).Decode(&pdfMeta)
+	rPDF.Body.Close()
+	if pdfMeta.Kind != AttachmentKindFile || pdfMeta.MediaType != "application/pdf" || pdfMeta.Name != "chat-article.pdf" || pdfMeta.Bytes != len(pdfBytes) {
+		t.Fatalf("unexpected pdfMeta: %+v", pdfMeta)
+	}
+
+	xlsxBytes := []byte{'P', 'K', 0x03, 0x04, 0x00, 0x01, 0x02}
+	rXLSX := doUpload(xlsxBytes, "application/octet-stream", "budget.xlsx")
+	if rXLSX.StatusCode != http.StatusCreated {
+		rXLSX.Body.Close()
+		t.Fatalf("xlsx upload: got %d", rXLSX.StatusCode)
+	}
+	var xlsxMeta AttachmentMeta
+	_ = json.NewDecoder(rXLSX.Body).Decode(&xlsxMeta)
+	rXLSX.Body.Close()
+	wantXLSXType := "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	if xlsxMeta.Kind != AttachmentKindFile || xlsxMeta.MediaType != wantXLSXType || xlsxMeta.Name != "budget.xlsx" {
+		t.Fatalf("unexpected xlsxMeta: %+v", xlsxMeta)
+	}
+
+	rDirectPDF := doUpload(pdfBytes, "application/pdf", "paper.pdf")
+	rDirectPDF.Body.Close()
+	if rDirectPDF.StatusCode != http.StatusCreated {
+		t.Fatalf("direct application/pdf upload: got %d, want 201", rDirectPDF.StatusCode)
+	}
+
+	// Submit PDF + XLSX and verify extensions, prompt markers, and verbatim bytes on disk.
+	docMsg, _ := json.Marshal(map[string]any{
+		"prompt":      "summarize",
+		"attachments": []string{pdfMeta.ID, xlsxMeta.ID},
+	})
+	docReq, _ := http.NewRequest("POST", ts.URL+"/message", bytes.NewReader(docMsg))
+	docReq.Header.Set("Authorization", "Bearer "+tok)
+	docReq.Header.Set("Content-Type", "application/json")
+	rDocMsg, err := http.DefaultClient.Do(docReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rDocMsg.Body.Close()
+	if rDocMsg.StatusCode != http.StatusAccepted {
+		t.Fatalf("submit docs: got %d, want 202", rDocMsg.StatusCode)
+	}
+
+	docPrompt := <-doneCh
+	if !strings.Contains(docPrompt, `[attached file "chat-article.pdf" saved to `) ||
+		!strings.Contains(docPrompt, `.pdf (application/pdf,`) ||
+		!strings.Contains(docPrompt, `inspect it with your tools]`) {
+		t.Fatalf("unexpected pdf marker in %q", docPrompt)
+	}
+	if !strings.Contains(docPrompt, `[attached file "budget.xlsx" saved to `) ||
+		!strings.Contains(docPrompt, `.xlsx (`+wantXLSXType) {
+		t.Fatalf("unexpected xlsx marker in %q", docPrompt)
+	}
+	pdfIdx := strings.Index(docPrompt, "saved to ")
+	pdfRest := docPrompt[pdfIdx+len("saved to "):]
+	pdfPath := pdfRest[:strings.IndexByte(pdfRest, ' ')]
+	gotPDF, err := os.ReadFile(pdfPath)
+	if err != nil || !bytes.Equal(gotPDF, pdfBytes) {
+		t.Fatalf("saved pdf bytes mismatch: err=%v len=%d", err, len(gotPDF))
+	}
 }

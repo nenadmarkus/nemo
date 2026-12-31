@@ -51,6 +51,7 @@ const (
 	// Attachment kinds.
 	AttachmentKindText  = "text"
 	AttachmentKindImage = "image"
+	AttachmentKindFile  = "file"
 
 	// Markers (fixed strings counted inside caps/reserves).
 	TruncationMarker    = " [truncated]"

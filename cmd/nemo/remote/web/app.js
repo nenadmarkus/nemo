@@ -14,6 +14,8 @@
   const IMAGE_JPEG_QUALITY = 0.85;
   const IMAGE_JPEG_FALLBACK_QUALITY = 0.65;
   const RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|ico|tiff?)$/i;
+  const BINARY_FILE_EXT_RE =
+    /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|epub|zip|tar|t?gz|bz2|xz|7z|rar|sqlite3?|db|parquet|feather|arrow|npy|npz|pkl|mp3|wav|m4a|ogg|flac|mp4|webm|mov|wasm|bin|exe|dll|so|dylib|ttf|otf|woff2?|pcap|eml|msg)$/i;
   const utf8Encoder = new TextEncoder();
   const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -405,6 +407,8 @@
     if (att.kind === 'image') {
       const dims = att.width && att.height ? att.width + '×' + att.height + ', ' : '';
       detail = dims + humanBytes(att.bytes);
+    } else if (att.kind === 'file') {
+      detail = humanBytes(att.bytes);
     } else {
       detail = att.lines + ' lines, ' + humanBytes(att.bytes);
     }
@@ -602,7 +606,28 @@
     }
   }
 
-  async function queueTextFileAttachment(file) {
+  function queueBinaryFileAttachment(file) {
+    const att = {
+      localId: ++nextAttachmentNum,
+      id: null,
+      kind: 'file',
+      contentType: 'application/octet-stream',
+      name: file.name || 'file.bin',
+      epoch: '',
+      body: file,
+      lines: 0,
+      bytes: file.size,
+      width: 0,
+      height: 0,
+      status: 'uploading',
+      removed: false,
+      abort: null,
+    };
+    attachments.push(att);
+    startAttachmentUpload(att);
+  }
+
+  async function queueFileAttachment(file) {
     const label = file.name || 'file';
     if (file.size === 0) {
       showFormError('file is empty: ' + label);
@@ -618,18 +643,23 @@
       );
       return;
     }
+    // Preserve known binary/document formats verbatim (never normalize CRLF in PDFs/Office/archives).
+    if (BINARY_FILE_EXT_RE.test(file.name || '')) {
+      queueBinaryFileAttachment(file);
+      return;
+    }
     try {
       const buf = await file.arrayBuffer();
       const rawBytes = new Uint8Array(buf);
       if (rawBytes.includes(0)) {
-        showFormError('unsupported binary file: ' + label + ' (only UTF-8 text and image files are supported)');
+        queueBinaryFileAttachment(file);
         return;
       }
       let decoded;
       try {
         decoded = utf8FatalDecoder.decode(rawBytes);
       } catch (_) {
-        showFormError('unsupported binary file: ' + label + ' (only UTF-8 text and image files are supported)');
+        queueBinaryFileAttachment(file);
         return;
       }
       const text = decoded.replace(/\r\n?/g, '\n');
@@ -646,7 +676,7 @@
       if (isRasterImageFile(file)) {
         queueImageAttachment(file);
       } else {
-        queueTextFileAttachment(file);
+        queueFileAttachment(file);
       }
     }
   }

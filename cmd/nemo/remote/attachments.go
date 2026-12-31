@@ -51,6 +51,79 @@ func isSupportedImageMediaType(mt string) bool {
 	return ok
 }
 
+func isSupportedFileMediaType(mt string) bool {
+	switch mt {
+	case "application/octet-stream",
+		"application/pdf",
+		"application/zip",
+		"application/gzip",
+		"application/x-gzip",
+		"application/msword",
+		"application/vnd.ms-excel",
+		"application/vnd.ms-powerpoint",
+		"application/rtf",
+		"application/epub+zip",
+		"application/vnd.sqlite3",
+		"application/x-sqlite3":
+		return true
+	}
+	return strings.HasPrefix(mt, "application/vnd.openxmlformats-officedocument.") ||
+		strings.HasPrefix(mt, "application/vnd.oasis.opendocument.")
+}
+
+var extMediaTypes = map[string]string{
+	"pdf":     "application/pdf",
+	"docx":    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"xlsx":    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"pptx":    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	"doc":     "application/msword",
+	"xls":     "application/vnd.ms-excel",
+	"ppt":     "application/vnd.ms-powerpoint",
+	"odt":     "application/vnd.oasis.opendocument.text",
+	"ods":     "application/vnd.oasis.opendocument.spreadsheet",
+	"odp":     "application/vnd.oasis.opendocument.presentation",
+	"epub":    "application/epub+zip",
+	"parquet": "application/vnd.apache.parquet",
+	"sqlite":  "application/vnd.sqlite3",
+	"sqlite3": "application/vnd.sqlite3",
+	"db":      "application/vnd.sqlite3",
+}
+
+func safeFileExt(name, fallback string) string {
+	ext := strings.TrimPrefix(strings.ToLower(path.Ext(name)), ".")
+	if ext == "" || len(ext) > 10 {
+		return fallback
+	}
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return fallback
+		}
+	}
+	return ext
+}
+
+func detectFileMediaType(declared, name string, head []byte) string {
+	if declared != "" && declared != "application/octet-stream" {
+		return declared
+	}
+	if ext := safeFileExt(name, ""); ext != "" {
+		if mt, ok := extMediaTypes[ext]; ok {
+			return mt
+		}
+	}
+	if len(head) > 0 {
+		sniffed := http.DetectContentType(head)
+		if semi := strings.IndexByte(sniffed, ';'); semi >= 0 {
+			sniffed = strings.TrimSpace(sniffed[:semi])
+		}
+		if sniffed != "" && sniffed != "text/plain" {
+			return sniffed
+		}
+	}
+	return "application/octet-stream"
+}
+
 // AttachmentMeta is the wire representation returned by POST /attachments.
 type AttachmentMeta struct {
 	ID        string `json:"id"`
@@ -118,14 +191,16 @@ func (s *attachmentStore) create(data []byte) (AttachmentMeta, error) {
 	return s.createFromReader(context.Background(), bytes.NewReader(data), int64(len(data)), "text/plain", "")
 }
 
-// createFromReader streams a UTF-8 text or raster image attachment from r
-// directly into a temp file while validating content incrementally and
-// enforcing per-attachment and aggregate pending quotas.
+// createFromReader streams a UTF-8 text, raster image, or general binary file
+// attachment from r directly into a temp file while validating content
+// incrementally and enforcing per-attachment and aggregate pending quotas.
 // contentLength <= 0 indicates an unknown length (e.g. chunked body).
 func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, contentLength int64, mediaType, rawName string) (AttachmentMeta, error) {
+	name := sanitizeAttachmentName(rawName)
+
 	kind := AttachmentKindText
 	maxSize := s.maxBytes
-	fileExt := "txt"
+	fileExt := safeFileExt(name, "txt")
 	filePrefix := "paste"
 
 	switch {
@@ -136,6 +211,11 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 		maxSize = s.maxImageBytes
 		fileExt = supportedImageExts[mediaType]
 		filePrefix = "image"
+	case isSupportedFileMediaType(mediaType):
+		kind = AttachmentKindFile
+		maxSize = s.maxBytes
+		fileExt = safeFileExt(name, "bin")
+		filePrefix = "file"
 	default:
 		return AttachmentMeta{}, ErrUnsupportedMedia
 	}
@@ -146,8 +226,6 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 	if contentLength > int64(maxSize) {
 		return AttachmentMeta{}, ErrAttachmentTooLarge
 	}
-
-	name := sanitizeAttachmentName(rawName)
 
 	var idBytes [16]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
@@ -262,7 +340,8 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 			}
 
 			chunk := buf[:n]
-			if kind == AttachmentKindText {
+			switch kind {
+			case AttachmentKindText:
 				nextCarry, ok := validateUTF8Chunk(carry[:carryLen], chunk)
 				if !ok {
 					streamErr = ErrInvalidAttachment
@@ -270,17 +349,26 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 				}
 				carryLen = copy(carry[:], nextCarry)
 				newlines += bytes.Count(chunk, []byte{'\n'})
-			} else if !imageVerified {
-				copied := copy(head[headLen:], chunk)
-				headLen += copied
-				if headLen >= len(head) {
-					sniffedMedia = nemo.SniffImage(head[:headLen])
-					if sniffedMedia == "" {
-						streamErr = ErrInvalidImage
-						break
+			case AttachmentKindImage:
+				if !imageVerified {
+					copied := copy(head[headLen:], chunk)
+					headLen += copied
+					if headLen >= len(head) {
+						sniffedMedia = nemo.SniffImage(head[:headLen])
+						if sniffedMedia == "" {
+							streamErr = ErrInvalidImage
+							break
+						}
+						imageVerified = true
 					}
-					imageVerified = true
 				}
+			case AttachmentKindFile:
+				if headLen < len(head) {
+					headLen += copy(head[headLen:], chunk)
+				}
+			}
+			if streamErr != nil {
+				break
 			}
 
 			if _, wErr := f.Write(chunk); wErr != nil {
@@ -318,12 +406,13 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 	}
 
 	lines := 0
-	if kind == AttachmentKindText {
+	switch kind {
+	case AttachmentKindText:
 		if carryLen > 0 {
 			return AttachmentMeta{}, ErrInvalidAttachment
 		}
 		lines = newlines + 1
-	} else {
+	case AttachmentKindImage:
 		if !imageVerified {
 			sniffedMedia = nemo.SniffImage(head[:headLen])
 			if sniffedMedia == "" {
@@ -331,6 +420,8 @@ func (s *attachmentStore) createFromReader(ctx context.Context, r io.Reader, con
 			}
 		}
 		mediaType = sniffedMedia
+	case AttachmentKindFile:
+		mediaType = detectFileMediaType(mediaType, name, head[:headLen])
 	}
 
 	s.mu.Lock()
@@ -605,7 +696,8 @@ func formatPromptWithAttachments(prompt string, atts []storedAttachment) string 
 	}
 	markers := make([]string, len(atts))
 	for i, a := range atts {
-		if a.kind == AttachmentKindImage {
+		switch a.kind {
+		case AttachmentKindImage:
 			if a.name != "" {
 				markers[i] = fmt.Sprintf("[attached image %q saved to %s (%s, %d bytes); read it with the read tool]",
 					a.name, a.path, a.mediaType, a.bytes)
@@ -613,13 +705,21 @@ func formatPromptWithAttachments(prompt string, atts []storedAttachment) string 
 				markers[i] = fmt.Sprintf("[attached image saved to %s (%s, %d bytes); read it with the read tool]",
 					a.path, a.mediaType, a.bytes)
 			}
-			continue
-		}
-		if a.name != "" {
-			markers[i] = fmt.Sprintf("[attached file %q saved to %s (%d lines, %d bytes); read it with the read tool]",
-				a.name, a.path, a.lines, a.bytes)
-		} else {
-			markers[i] = pastemarker.Format(a.path, a.lines, a.bytes)
+		case AttachmentKindFile:
+			if a.name != "" {
+				markers[i] = fmt.Sprintf("[attached file %q saved to %s (%s, %d bytes); inspect it with your tools]",
+					a.name, a.path, a.mediaType, a.bytes)
+			} else {
+				markers[i] = fmt.Sprintf("[attached file saved to %s (%s, %d bytes); inspect it with your tools]",
+					a.path, a.mediaType, a.bytes)
+			}
+		default:
+			if a.name != "" {
+				markers[i] = fmt.Sprintf("[attached file %q saved to %s (%d lines, %d bytes); read it with the read tool]",
+					a.name, a.path, a.lines, a.bytes)
+			} else {
+				markers[i] = pastemarker.Format(a.path, a.lines, a.bytes)
+			}
 		}
 	}
 	if strings.TrimSpace(prompt) == "" {

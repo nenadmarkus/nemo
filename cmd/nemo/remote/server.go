@@ -256,7 +256,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	ct := r.Header.Get("Content-Type")
 	mediaType, params, err := mime.ParseMediaType(ct)
 	if err != nil {
-		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain or a supported image (webp, png, jpeg, gif, bmp)")
+		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain, application/octet-stream, or a supported document/image type")
 		return
 	}
 	var maxBody int
@@ -269,8 +269,10 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		maxBody = s.broker.MaxAttachmentBytes()
 	case isSupportedImageMediaType(mediaType):
 		maxBody = s.broker.MaxImageAttachmentBytes()
+	case isSupportedFileMediaType(mediaType):
+		maxBody = s.broker.MaxAttachmentBytes()
 	default:
-		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain or a supported image (webp, png, jpeg, gif, bmp)")
+		writeJSONError(w, http.StatusUnsupportedMediaType, "content-type must be text/plain, application/octet-stream, or a supported document/image type")
 		return
 	}
 

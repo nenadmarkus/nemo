@@ -217,7 +217,7 @@ docker run --rm --read-only --tmpfs /tmp:rw,exec,nosuid --cap-drop=ALL \
 
 `-serve host:port` starts a headless single-session HTTP/SSE server with an
 embedded status page (`/`), SSE event stream (`/events`), JSON commands
-(`POST /message`, `POST /cancel`), and text/image attachment uploads
+(`POST /message`, `POST /cancel`), and file/image/paste attachment uploads
 (`POST /attachments`, `DELETE /attachments/{id}`). It cannot be combined with
 `-task`, `-output` or `-plain`.
 
@@ -295,15 +295,18 @@ rebinding can reach `127.0.0.1`.
   (`-p 127.0.0.1:8787:8787`), keeping the default bearer token enabled unless
   the ingress enforces its own auth.
 - **Fixed v0 limits**: 60-minute turn deadline; 1 MiB JSON request body cap;
-  attachments up to 16 MiB for UTF-8 text and 4 MiB for raster images
-  (`webp`, `png`, `jpeg`, `gif`, `bmp`) with 32 pending / 64 MiB pending total,
-  16 per turn, and a 30-minute pending TTL from upload; consumed files are
-  retained on disk up to 128 MiB with oldest-first pruning and removed on
+  attachments up to 16 MiB for UTF-8 text and general files (PDF, XLSX, DOCX,
+  PPTX, CSV, ZIP, SQLite, Parquet, audio/video, etc.) and 4 MiB for raster
+  images (`webp`, `png`, `jpeg`, `gif`, `bmp`) with 32 pending / 64 MiB pending
+  total, 16 per turn, and a 30-minute pending TTL from upload; consumed files
+  are retained on disk up to 128 MiB with oldest-first pruning and removed on
   shutdown. In the web UI, you can paste large text (> 512 lines or > 64 KiB),
-  paste images, drag & drop files, or use the `+` attach button (images are
+  paste images, drag & drop any file, or use the `+` attach button (images are
   resized to at most 2000px and converted to WebP in the browser before upload,
-  falling back to JPEG if the browser lacks WebP canvas encoding; note that the
-  `read` tool paginates text by line, so multi-line attachments read in chunks
-  while a single line over 64 KiB is truncated); bounded view (200 turns / 2
-  MiB; 1 MiB / 1024 items per turn); 4 MiB / 2048-event replay and per-client
-  buffers; at most 16 concurrent SSE streams.
+  falling back to JPEG if the browser lacks WebP canvas encoding; text files
+  and pastes are inspected with the `read` tool, while binary/document files
+  are saved with their original extension for the agent's tools; note that
+  `read` paginates text by line, so multi-line attachments read in chunks while
+  a single line over 64 KiB is truncated); bounded view (200 turns / 2 MiB; 1
+  MiB / 1024 items per turn); 4 MiB / 2048-event replay and per-client buffers;
+  at most 16 concurrent SSE streams.

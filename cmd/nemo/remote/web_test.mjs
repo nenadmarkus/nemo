@@ -1346,8 +1346,8 @@ test('7. Large paste attachments: threshold, upload/X remove, send lock, retry, 
   }
 });
 
-// 8. Image paste, drag & drop, file picker, and browser-side resize + WebP conversion
-test('8. Image paste, drag & drop, file picker, browser resize to <=2000px WebP, and binary rejection', async (browser) => {
+// 8. Image paste, drag & drop, file picker (PDF/XLSX/CSV/SVG/binary), and browser-side resize + WebP conversion
+test('8. Image paste, drag & drop, file picker (PDF/XLSX/CSV/SVG), and browser resize to <=2000px WebP', async (browser) => {
   const uploads = [];
   const deletes = [];
   const messages = [];
@@ -1378,14 +1378,15 @@ test('8. Image paste, drag & drop, file picker, browser resize to <=2000px WebP,
       uploads.push({ ct, name, buf });
       const id = 'img-att-' + ++nextAttID;
       const isImage = ct.startsWith('image/');
+      const isText = ct.startsWith('text/');
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           id,
-          kind: isImage ? 'image' : 'text',
+          kind: isImage ? 'image' : isText ? 'text' : 'file',
           media_type: ct.split(';')[0],
           name,
-          lines: isImage ? 0 : buf.toString('utf8').split('\n').length,
+          lines: isText ? buf.toString('utf8').split('\n').length : 0,
           bytes: buf.length,
         })
       );
@@ -1475,7 +1476,9 @@ test('8. Image paste, drag & drop, file picker, browser resize to <=2000px WebP,
     assert.ok(tinyUpload, 'dropped PNG converted to tiny.webp');
     assert.equal(tinyUpload.ct, 'image/webp');
 
-    // 3) File picker (#file-input): SVG goes as text/plain; binary NUL file rejected client-side.
+    // 3) File picker (#file-input): SVG & CSV upload as text/plain; PDF & XLSX/binary upload verbatim as application/octet-stream!
+    const pdfPayload = Buffer.from('%PDF-1.7\r\n1 0 obj\r\n<<>>\r\nendobj\r\n%%EOF\r\n', 'utf8');
+    const xlsxPayload = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0x02]);
     await sess.page.locator('#file-input').setInputFiles([
       {
         name: 'diagram.svg',
@@ -1483,22 +1486,40 @@ test('8. Image paste, drag & drop, file picker, browser resize to <=2000px WebP,
         buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
       },
       {
-        name: 'archive.bin',
-        mimeType: 'application/octet-stream',
-        buffer: Buffer.from([0x50, 0x4b, 0x00, 0x04]),
+        name: 'chat-article.pdf',
+        mimeType: 'application/pdf',
+        buffer: pdfPayload,
+      },
+      {
+        name: 'report.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        buffer: xlsxPayload,
+      },
+      {
+        name: 'data.csv',
+        mimeType: 'text/csv',
+        buffer: Buffer.from('a,b\r\n1,2\r\n'),
       },
     ]);
     await sess.page.waitForFunction(
-      () => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 4
+      () => document.querySelectorAll('#attachments .attachment:not(.attachment-uploading)').length === 7
     );
-    assert.match(await sess.page.locator('#form-error').textContent(), /unsupported binary file: archive\.bin/);
-    const svgUpload = uploads.find((u) => u.name === 'diagram.svg');
-    assert.ok(svgUpload, 'SVG should upload as text/plain');
-    assert.match(svgUpload.ct, /^text\/plain/);
+    assert.equal(await sess.page.locator('#form-error').evaluate((e) => e.classList.contains('hidden')), true);
 
-    // 4) Remove first attachment via X -> calls DELETE; submit remaining 3 attachments.
+    const svgUpload = uploads.find((u) => u.name === 'diagram.svg');
+    const pdfUpload = uploads.find((u) => u.name === 'chat-article.pdf');
+    const xlsxUpload = uploads.find((u) => u.name === 'report.xlsx');
+    const csvUpload = uploads.find((u) => u.name === 'data.csv');
+    assert.ok(svgUpload && /^text\/plain/.test(svgUpload.ct), 'SVG should upload as text/plain');
+    assert.ok(csvUpload && /^text\/plain/.test(csvUpload.ct), 'CSV should upload as text/plain');
+    assert.ok(pdfUpload && pdfUpload.ct === 'application/octet-stream', 'PDF should upload as application/octet-stream');
+    assert.equal(Buffer.compare(pdfUpload.buf, pdfPayload), 0, 'PDF CRLF bytes must be preserved verbatim');
+    assert.ok(xlsxUpload && xlsxUpload.ct === 'application/octet-stream', 'XLSX should upload as application/octet-stream');
+    assert.equal(Buffer.compare(xlsxUpload.buf, xlsxPayload), 0, 'XLSX binary bytes must be preserved verbatim');
+
+    // 4) Remove first attachment via X -> calls DELETE; submit remaining 6 attachments.
     await sess.page.locator('#attachments .attachment').first().locator('.attachment-remove').click();
-    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment').length === 3);
+    await sess.page.waitForFunction(() => document.querySelectorAll('#attachments .attachment').length === 6);
     await sess.page.waitForTimeout(50);
     assert.deepEqual(deletes, ['img-att-1']);
 
@@ -1511,7 +1532,7 @@ test('8. Image paste, drag & drop, file picker, browser resize to <=2000px WebP,
     );
     assert.equal(messages.length, 1);
     assert.equal(messages[0].prompt, 'review these');
-    assert.equal(messages[0].attachments.length, 3);
+    assert.equal(messages[0].attachments.length, 6);
 
     streamRes.write(sseFrame(`ep1:${++nextSeq}`, 'turnStart', { turn: 'ep1:t1', prompt: 'review these' }));
     streamRes.write(
