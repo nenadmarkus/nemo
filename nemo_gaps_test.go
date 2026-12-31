@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -407,22 +408,24 @@ func TestSleepCtx(t *testing.T) {
 }
 
 func TestLLMCall(t *testing.T) {
-	// 200 OK + Authorization & Content-Type headers.
-	var gotAuth, gotCT string
+	// 200 OK + Authorization, Content-Type, Referer, and custom headers.
+	var gotAuth, gotCT, gotRef, gotCustom string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotCT = r.Header.Get("Content-Type")
+		gotRef = r.Header.Get("Referer")
+		gotCustom = r.Header.Get("X-Test-Hdr")
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, `{"ok":true}`)
 	}))
 	defer srv.Close()
 
-	code, body, err := llmCall(context.Background(), srv.URL, "secret-key", []byte(`{}`))
+	code, body, err := llmCall(context.Background(), srv.URL, "secret-key", map[string]string{"X-Test-Hdr": "v1"}, []byte(`{}`))
 	if err != nil || code != 200 || string(body) != `{"ok":true}` {
 		t.Fatalf("200 OK = (%d, %q, %v)", code, body, err)
 	}
-	if gotAuth != "Bearer secret-key" || gotCT != "application/json" {
-		t.Errorf("headers auth=%q ct=%q", gotAuth, gotCT)
+	if gotAuth != "Bearer secret-key" || gotCT != "application/json" || gotRef != defaultReferer || gotCustom != "v1" {
+		t.Errorf("headers auth=%q ct=%q ref=%q custom=%q", gotAuth, gotCT, gotRef, gotCustom)
 	}
 
 	// 400 fail-fast (1 attempt, returns status & body with nil error).
@@ -433,15 +436,20 @@ func TestLLMCall(t *testing.T) {
 		fmt.Fprint(w, `{"error":"bad"}`)
 	}))
 	defer srv400.Close()
-	code, body, err = llmCall(context.Background(), srv400.URL, "k", []byte(`{}`))
+	code, body, err = llmCall(context.Background(), srv400.URL, "k", nil, []byte(`{}`))
 	if err != nil || code != 400 || string(body) != `{"error":"bad"}` || atomic.LoadInt32(&hits400) != 1 {
 		t.Errorf("400 fail-fast = (%d, %q, %v, hits=%d)", code, body, err, atomic.LoadInt32(&hits400))
 	}
 
-	// 429 -> 500 -> 200 recovery with Retry-After: 0.
+	// 429 -> 500 -> 200 recovery with Retry-After: 0, re-applying custom headers on every attempt.
 	var hitsRetry int32
+	var retryMu sync.Mutex
+	var retryHdrs []string
 	srvRetry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&hitsRetry, 1)
+		retryMu.Lock()
+		retryHdrs = append(retryHdrs, r.Header.Get("X-Retry-Hdr"))
+		retryMu.Unlock()
 		w.Header().Set("Retry-After", "0")
 		switch n {
 		case 1:
@@ -456,9 +464,12 @@ func TestLLMCall(t *testing.T) {
 		}
 	}))
 	defer srvRetry.Close()
-	code, body, err = llmCall(context.Background(), srvRetry.URL, "k", []byte(`{}`))
+	code, body, err = llmCall(context.Background(), srvRetry.URL, "k", map[string]string{"X-Retry-Hdr": "keep"}, []byte(`{}`))
 	if err != nil || code != 200 || string(body) != "recovered" || atomic.LoadInt32(&hitsRetry) != 3 {
 		t.Errorf("retry recovery = (%d, %q, %v, hits=%d)", code, body, err, atomic.LoadInt32(&hitsRetry))
+	}
+	if len(retryHdrs) != 3 || retryHdrs[0] != "keep" || retryHdrs[1] != "keep" || retryHdrs[2] != "keep" {
+		t.Errorf("retry headers = %v, want 3x keep", retryHdrs)
 	}
 
 	// Context cancel during backoff (Retry-After > maxBackoff clamps to 5s, cancelled after 30ms).
@@ -470,13 +481,13 @@ func TestLLMCall(t *testing.T) {
 	defer srvBackoff.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	_, _, err = llmCall(ctx, srvBackoff.URL, "k", []byte(`{}`))
+	_, _, err = llmCall(ctx, srvBackoff.URL, "k", nil, []byte(`{}`))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("backoff cancel = %v, want DeadlineExceeded", err)
 	}
 
 	// Invalid URL fails immediately.
-	if _, _, err := llmCall(context.Background(), "http://[::1", "k", []byte(`{}`)); err == nil {
+	if _, _, err := llmCall(context.Background(), "http://[::1", "k", nil, []byte(`{}`)); err == nil {
 		t.Errorf("invalid url: expected error")
 	}
 
@@ -490,7 +501,7 @@ func TestLLMCall(t *testing.T) {
 		w.Write(oversized)
 	}))
 	defer srvOver.Close()
-	if _, _, err := llmCall(context.Background(), srvOver.URL, "k", []byte(`{}`)); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if _, _, err := llmCall(context.Background(), srvOver.URL, "k", nil, []byte(`{}`)); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("oversized response = %v, want exceeds error", err)
 	}
 	if atomic.LoadInt32(&hitsOver) != int32(maxRetries+1) {
@@ -988,10 +999,15 @@ func TestLLMCallStreamRetryRecoveryAndHeaders(t *testing.T) {
 	var hits int32
 	var gotAuth, gotCT string
 	var gotReq map[string]any
+	var hdrMu sync.Mutex
+	var gotCustom []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&hits, 1)
 		gotAuth = r.Header.Get("Authorization")
 		gotCT = r.Header.Get("Content-Type")
+		hdrMu.Lock()
+		gotCustom = append(gotCustom, r.Header.Get("X-Stream-Hdr"))
+		hdrMu.Unlock()
 		json.NewDecoder(r.Body).Decode(&gotReq)
 		w.Header().Set("Retry-After", "0")
 		switch n {
@@ -1006,7 +1022,7 @@ func TestLLMCallStreamRetryRecoveryAndHeaders(t *testing.T) {
 	defer srv.Close()
 
 	var sys []string
-	res, err := llmCallStream(context.Background(), srv.URL, "tok123",
+	res, err := llmCallStream(context.Background(), srv.URL, "tok123", map[string]string{"X-Stream-Hdr": "retry-ok"},
 		map[string]any{"model": "m", "messages": []any{}},
 		nil, nil, func(s string) { sys = append(sys, s) })
 	if err != nil {
@@ -1017,6 +1033,9 @@ func TestLLMCallStreamRetryRecoveryAndHeaders(t *testing.T) {
 	}
 	if gotAuth != "Bearer tok123" || gotCT != "application/json" {
 		t.Errorf("headers auth=%q ct=%q", gotAuth, gotCT)
+	}
+	if len(gotCustom) != 3 || gotCustom[0] != "retry-ok" || gotCustom[1] != "retry-ok" || gotCustom[2] != "retry-ok" {
+		t.Errorf("stream retry headers = %v, want 3x retry-ok", gotCustom)
 	}
 	if gotReq["stream"] != true {
 		t.Errorf("stream = %v, want true", gotReq["stream"])
@@ -1062,7 +1081,7 @@ func TestLLMCallStreamPreVsPostTokenErrors(t *testing.T) {
 	defer srvPre.Close()
 
 	// Note: pre-token stream drop uses default backoff (1s on attempt 0), which is fast enough (1s).
-	res, err := llmCallStream(context.Background(), srvPre.URL, "k", map[string]any{"model": "m"}, nil, nil, nil)
+	res, err := llmCallStream(context.Background(), srvPre.URL, "k", nil, map[string]any{"model": "m"}, nil, nil, nil)
 	if err != nil || res.assistant["content"] != "recovered" || atomic.LoadInt32(&preHits) != 2 {
 		t.Errorf("pre-token retry = (%v, %v, hits=%d)", res.assistant, err, atomic.LoadInt32(&preHits))
 	}
@@ -1088,7 +1107,7 @@ func TestLLMCallStreamPreVsPostTokenErrors(t *testing.T) {
 	defer srvPost.Close()
 
 	var got strings.Builder
-	res, err = llmCallStream(context.Background(), srvPost.URL, "k", map[string]any{"model": "m"},
+	res, err = llmCallStream(context.Background(), srvPost.URL, "k", nil, map[string]any{"model": "m"},
 		nil, func(s string) { got.WriteString(s) }, nil)
 	if err == nil || !res.streamed || got.String() != "partial" || atomic.LoadInt32(&postHits) != 1 {
 		t.Errorf("post-token error = (streamed=%v, got=%q, err=%v, hits=%d)", res.streamed, got.String(), err, atomic.LoadInt32(&postHits))
@@ -1104,7 +1123,7 @@ func TestLLMCallStreamRetryAfterClampInvalidCancelAndErrors(t *testing.T) {
 	}))
 	defer srvClamp.Close()
 	var sys1 []string
-	_, err := llmCallStream(ctx1, srvClamp.URL, "k", map[string]any{"model": "m"}, nil, nil, func(s string) {
+	_, err := llmCallStream(ctx1, srvClamp.URL, "k", nil, map[string]any{"model": "m"}, nil, nil, func(s string) {
 		sys1 = append(sys1, s)
 		if strings.Contains(s, "retrying in 5s") {
 			cancel1()
@@ -1125,7 +1144,7 @@ func TestLLMCallStreamRetryAfterClampInvalidCancelAndErrors(t *testing.T) {
 	}))
 	defer srvInvalidRA.Close()
 	var sys2 []string
-	_, err = llmCallStream(ctx2, srvInvalidRA.URL, "k", map[string]any{"model": "m"}, nil, nil, func(s string) {
+	_, err = llmCallStream(ctx2, srvInvalidRA.URL, "k", nil, map[string]any{"model": "m"}, nil, nil, func(s string) {
 		sys2 = append(sys2, s)
 		if strings.Contains(s, "retrying in 1s") {
 			cancel2()
@@ -1144,7 +1163,7 @@ func TestLLMCallStreamRetryAfterClampInvalidCancelAndErrors(t *testing.T) {
 	ln.Close()
 	ctx3, cancel3 := context.WithCancel(context.Background())
 	var sys3 []string
-	_, err = llmCallStream(ctx3, "http://"+closedAddr+"/v1", "k", map[string]any{"model": "m"}, nil, nil, func(s string) {
+	_, err = llmCallStream(ctx3, "http://"+closedAddr+"/v1", "k", nil, map[string]any{"model": "m"}, nil, nil, func(s string) {
 		sys3 = append(sys3, s)
 		if strings.Contains(s, "attempt 1/3 failed") {
 			cancel3()
@@ -1163,7 +1182,7 @@ func TestLLMCallStreamRetryAfterClampInvalidCancelAndErrors(t *testing.T) {
 		w.Write(oversized)
 	}))
 	defer srvOver400.Close()
-	_, err = llmCallStream(context.Background(), srvOver400.URL, "k", map[string]any{"model": "m"}, nil, nil, nil)
+	_, err = llmCallStream(context.Background(), srvOver400.URL, "k", nil, map[string]any{"model": "m"}, nil, nil, nil)
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 		t.Fatalf("oversized 400 err = %v (%T), want *APIError 400", err, err)
@@ -1185,7 +1204,7 @@ func TestLLMCallStreamRetryAfterClampInvalidCancelAndErrors(t *testing.T) {
 	}))
 	defer srvOver500.Close()
 	var sys500 []string
-	_, err = llmCallStream(context.Background(), srvOver500.URL, "k", map[string]any{"model": "m"}, nil, nil, func(s string) { sys500 = append(sys500, s) })
+	_, err = llmCallStream(context.Background(), srvOver500.URL, "k", nil, map[string]any{"model": "m"}, nil, nil, func(s string) { sys500 = append(sys500, s) })
 	if err == nil || atomic.LoadInt32(&hits500) != int32(maxRetries+1) {
 		t.Errorf("oversized 500 = (%v, hits=%d)", err, atomic.LoadInt32(&hits500))
 	}
@@ -1194,10 +1213,10 @@ func TestLLMCallStreamRetryAfterClampInvalidCancelAndErrors(t *testing.T) {
 	}
 
 	// 6. Invalid URL and unmarshalable reqBody fail immediately.
-	if _, err := llmCallStream(context.Background(), "http://[::1", "k", map[string]any{"model": "m"}, nil, nil, nil); err == nil {
+	if _, err := llmCallStream(context.Background(), "http://[::1", "k", nil, map[string]any{"model": "m"}, nil, nil, nil); err == nil {
 		t.Errorf("invalid URL: expected error")
 	}
-	if _, err := llmCallStream(context.Background(), "http://127.0.0.1:1", "k", map[string]any{"bad": make(chan int)}, nil, nil, nil); err == nil {
+	if _, err := llmCallStream(context.Background(), "http://127.0.0.1:1", "k", nil, map[string]any{"bad": make(chan int)}, nil, nil, nil); err == nil {
 		t.Errorf("unmarshalable reqBody: expected error")
 	}
 }

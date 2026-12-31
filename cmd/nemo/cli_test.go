@@ -1383,6 +1383,7 @@ func TestBuildAgentIsolationAndPropagation(t *testing.T) {
 		},
 		SystemPrompt: "custom root prompt",
 		Extra:        map[string]any{"tag": "v1"},
+		Headers:      map[string]string{"X-Tag": "v1"},
 	}
 
 	root, sub := buildAgents(cfg)
@@ -1426,6 +1427,9 @@ func TestBuildAgentIsolationAndPropagation(t *testing.T) {
 		}
 		if !reflect.DeepEqual(ag.Extra, cfg.Extra) {
 			t.Errorf("%s Extra = %+v, want %+v", ag.Name, ag.Extra, cfg.Extra)
+		}
+		if !reflect.DeepEqual(ag.Headers, cfg.Headers) {
+			t.Errorf("%s Headers = %+v, want %+v", ag.Name, ag.Headers, cfg.Headers)
 		}
 	}
 	wantRootPrompt := nemo.ResolveSystemPrompt(cfg.SystemPrompt)

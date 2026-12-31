@@ -66,6 +66,7 @@ type config struct {
 	Compaction    nemo.CompactionConfig `json:"compaction"`     // zero value = enabled with defaults
 	SystemPrompt  string                `json:"system_prompt"`  // "" = nemo's default standing instructions
 	Extra         map[string]any        `json:"extra"`          // other request-body keys, merged verbatim
+	Headers       map[string]string     `json:"headers"`        // optional custom HTTP headers; nil enables OpenRouter attribution on openrouter.ai hosts
 }
 
 // loadConfig parses the -config value: a path to a JSON config file if one
@@ -94,6 +95,9 @@ func loadConfig(value string) (config, error) {
 		return config{}, fmt.Errorf("config: invalid JSON: %w", err)
 	}
 	if err := nemo.ValidateExtra(&nemo.Agent{Extra: cfg.Extra}); err != nil {
+		return config{}, fmt.Errorf("%s: %w", where, err)
+	}
+	if err := nemo.ValidateHeaders(&nemo.Agent{Headers: cfg.Headers}); err != nil {
 		return config{}, fmt.Errorf("%s: %w", where, err)
 	}
 	return cfg, nil
@@ -133,6 +137,7 @@ func buildAgents(cfg config) (root, sub *nemo.Agent) {
 		Model:         cfg.Model,
 		Tools:         nemo.DefaultTools(webpImageURL, gitFilter),
 		Extra:         cfg.Extra,
+		Headers:       cfg.Headers,
 		Temperature:   cfg.Temperature,
 		MaxTokens:     cfg.MaxTokens,
 		ContextWindow: cfg.ContextWindow,
@@ -146,6 +151,7 @@ func buildAgents(cfg config) (root, sub *nemo.Agent) {
 		Model:             cfg.Model,
 		Tools:             nemo.DefaultTools(webpImageURL, gitFilter),
 		Extra:             cfg.Extra,
+		Headers:           cfg.Headers,
 		Temperature:       cfg.Temperature,
 		MaxTokens:         cfg.MaxTokens,
 		MaxToolIterations: subagentMaxIterations,

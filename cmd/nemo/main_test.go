@@ -282,6 +282,51 @@ func TestLoadConfigExtra(t *testing.T) {
 	}
 }
 
+func TestLoadConfigHeaders(t *testing.T) {
+	// Omitted headers decodes as nil (so OpenRouter defaults apply).
+	cfgNil, err := loadConfig(`{"base_url":"https://openrouter.ai/api/v1","model":"m","api_key":"k"}`)
+	if err != nil {
+		t.Fatalf("omitted headers: %v", err)
+	}
+	if cfgNil.Headers != nil {
+		t.Errorf("omitted headers = %#v, want nil", cfgNil.Headers)
+	}
+
+	// Explicit empty headers decodes as non-nil empty map (suppresses OpenRouter defaults).
+	cfgEmpty, err := loadConfig(`{"base_url":"https://openrouter.ai/api/v1","model":"m","api_key":"k","headers":{}}`)
+	if err != nil {
+		t.Fatalf("empty headers: %v", err)
+	}
+	if cfgEmpty.Headers == nil || len(cfgEmpty.Headers) != 0 {
+		t.Errorf("empty headers = %#v, want non-nil empty map", cfgEmpty.Headers)
+	}
+
+	// Custom headers pass through.
+	cfg, err := loadConfig(`{"base_url":"https://example.test/v1","model":"m","api_key":"k",
+		"headers":{"X-OpenRouter-Title":"custom","X-Custom":"v"}}`)
+	if err != nil {
+		t.Fatalf("valid headers: %v", err)
+	}
+	if cfg.Headers["X-OpenRouter-Title"] != "custom" || cfg.Headers["X-Custom"] != "v" {
+		t.Errorf("headers = %#v", cfg.Headers)
+	}
+
+	// Reserved headers are refused (case-insensitive) without leaking api_key.
+	for _, key := range []string{"Authorization", "authorization", "Content-Type", "content-type"} {
+		_, err := loadConfig(fmt.Sprintf(`{"base_url":"https://example.test/v1","model":"m","api_key":"sk-secret-hdr","headers":{%q:"x"}}`, key))
+		if err == nil {
+			t.Errorf("headers.%s: accepted, want error", key)
+			continue
+		}
+		if !errors.Is(err, nemo.ErrReservedHeader) || !strings.Contains(err.Error(), key) {
+			t.Errorf("headers.%s: error %q does not wrap ErrReservedHeader / name key", key, err)
+		}
+		if strings.Contains(err.Error(), "sk-secret-hdr") {
+			t.Errorf("headers.%s: error leaks api_key: %v", key, err)
+		}
+	}
+}
+
 // TestBuildAgentExtra pins that extra reaches both agents built here: the
 // root and, like every other model knob, the subagent it delegates to.
 func TestBuildAgentExtra(t *testing.T) {

@@ -1230,7 +1230,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // body. Transient failures (network/read errors, 429 and 5xx) are retried up
 // to maxRetries times with capped exponential backoff, honoring Retry-After
 // when present.
-func llmCall(ctx context.Context, url, apiKey string, payload []byte) (int, []byte, error) {
+func llmCall(ctx context.Context, url, apiKey string, headers map[string]string, payload []byte) (int, []byte, error) {
 	for attempt := 0; ; attempt++ {
 		var resp *http.Response
 
@@ -1247,8 +1247,7 @@ func llmCall(ctx context.Context, url, apiKey string, payload []byte) (int, []by
 			cancel()
 			return 0, nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		req.Header.Set("Content-Type", "application/json")
+		applyLLMHeaders(req, apiKey, headers)
 
 		var respBody []byte
 		resp, err = httpClient.Do(req)
@@ -1863,6 +1862,7 @@ func (e *APIError) Error() string {
 func llmCallStream(
 	ctx context.Context,
 	url, apiKey string,
+	headers map[string]string,
 	reqBody map[string]any,
 	onReasoning, onContent, onSystem func(string),
 ) (sseResult, error) {
@@ -1891,8 +1891,7 @@ func llmCallStream(
 			cancel()
 			return sseResult{}, err
 		}
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		req.Header.Set("Content-Type", "application/json")
+		applyLLMHeaders(req, apiKey, headers)
 
 		resp, err = httpClient.Do(req)
 		if err == nil {
@@ -2330,11 +2329,12 @@ type Agent struct {
 	APIKey            string
 	Model             string
 	Tools             []Tool
-	Extra             map[string]any // nil/empty = omit; other request keys, see ValidateExtra
-	Temperature       *float64       // nil = omit from the request
-	MaxTokens         int            // 0 = omit from the request
-	MaxToolIterations int            // 0 = unbounded; >0 caps iterations per turn
-	ContextWindow     int            // 0 = DefaultContextWindow (1_000_000)
+	Extra             map[string]any    // nil/empty = omit; other request keys, see ValidateExtra
+	Headers           map[string]string // nil = OpenRouter attribution defaults on openrouter.ai hosts; non-nil = custom HTTP headers, see ValidateHeaders
+	Temperature       *float64          // nil = omit from the request
+	MaxTokens         int               // 0 = omit from the request
+	MaxToolIterations int               // 0 = unbounded; >0 caps iterations per turn
+	ContextWindow     int               // 0 = DefaultContextWindow (1_000_000)
 	Compaction        CompactionConfig
 	SystemPrompt      string
 }
@@ -2380,6 +2380,72 @@ func ValidateExtra(ag *Agent) error {
 	}
 	sort.Strings(bad)
 	return fmt.Errorf("%w: %s", ErrReservedExtraKey, strings.Join(bad, ", "))
+}
+
+const (
+	defaultReferer        = "https://github.com/nenadmarkus/nemo"
+	defaultOpenRouterName = "nemo"
+)
+
+// reservedHeaders are HTTP headers nemo owns (auth and JSON framing).
+// ValidateHeaders rejects them up front; applyLLMHeaders also skips them.
+var reservedHeaders = map[string]bool{
+	"Authorization": true,
+	"Content-Type":  true,
+}
+
+// ErrReservedHeader is wrapped into the error ValidateHeaders returns for a
+// header nemo owns; the message names the offending headers.
+var ErrReservedHeader = errors.New("headers: reserved header")
+
+func isReservedHeader(k string) bool {
+	return reservedHeaders[http.CanonicalHeaderKey(strings.TrimSpace(k))]
+}
+
+// ValidateHeaders reports whether ag.Headers holds only headers nemo does not
+// itself own. Callers building an agent from external config call it up front.
+func ValidateHeaders(ag *Agent) error {
+	if ag == nil {
+		return nil
+	}
+	var bad []string
+	for k := range ag.Headers {
+		if isReservedHeader(k) {
+			bad = append(bad, k)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Strings(bad)
+	return fmt.Errorf("%w: %s", ErrReservedHeader, strings.Join(bad, ", "))
+}
+
+func isOpenRouterHost(host string) bool {
+	host = strings.ToLower(host)
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
+// applyLLMHeaders attaches auth, framing, the RFC 9110 Referer header, and
+// either the caller's custom headers or — when headers is nil and the target
+// is OpenRouter — OpenRouter's public app-attribution headers.
+func applyLLMHeaders(req *http.Request, apiKey string, headers map[string]string) {
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Referer", defaultReferer)
+	if headers == nil {
+		if req.URL != nil && isOpenRouterHost(req.URL.Hostname()) {
+			req.Header.Set("HTTP-Referer", defaultReferer)
+			req.Header.Set("X-OpenRouter-Title", defaultOpenRouterName)
+		}
+		return
+	}
+	for k, v := range headers {
+		if strings.TrimSpace(k) == "" || isReservedHeader(k) {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 }
 
 // ErrMaxIterations is wrapped into the error Run returns when the agent
@@ -2562,7 +2628,7 @@ func (ag *Agent) Run(
 		reqBody := buildRequestBody(ag, s.Messages, specs)
 
 		// Stream the assistant reply through the caller's callbacks.
-		res, err := llmCallStream(ctx, ag.Endpoint, ag.APIKey, reqBody, onReasoning, onContent, onSystem)
+		res, err := llmCallStream(ctx, ag.Endpoint, ag.APIKey, ag.Headers, reqBody, onReasoning, onContent, onSystem)
 
 		// Step A: record billed usage for any response that arrived cleanly
 		// (including silent overflow).
@@ -3422,7 +3488,7 @@ func (ag *Agent) summarizeCall(ctx context.Context, s *Session, userPrompt strin
 		}
 	}
 
-	res, err := llmCallStream(ctx, ag.Endpoint, ag.APIKey, reqBody, nil, nil, onSystem)
+	res, err := llmCallStream(ctx, ag.Endpoint, ag.APIKey, ag.Headers, reqBody, nil, nil, onSystem)
 	if err != nil {
 		return "", err
 	}

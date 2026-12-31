@@ -23,8 +23,9 @@ type runConfig struct {
 	Compaction    nemo.CompactionConfig `json:"compaction"`
 	SystemPrompt  string                `json:"system_prompt"`
 	MaxIter       int                   `json:"max_tool_iterations"`
-	Tools         json.RawMessage       `json:"tools"` // "" or null = all JS-registered tools; otherwise a JSON array of names
-	Extra         map[string]any        `json:"extra"` // other request-body keys, merged verbatim
+	Tools         json.RawMessage       `json:"tools"`   // "" or null = all JS-registered tools; otherwise a JSON array of names
+	Extra         map[string]any        `json:"extra"`   // other request-body keys, merged verbatim
+	Headers       map[string]string     `json:"headers"` // optional custom HTTP headers; nil enables OpenRouter attribution on openrouter.ai hosts
 }
 
 // normalize folds base_url into endpoint, appending /chat/completions
@@ -35,6 +36,9 @@ type runConfig struct {
 // sets is likewise rejected here, before a request is made.
 func (c *runConfig) normalize() error {
 	if err := nemo.ValidateExtra(&nemo.Agent{Extra: c.Extra}); err != nil {
+		return err
+	}
+	if err := nemo.ValidateHeaders(&nemo.Agent{Headers: c.Headers}); err != nil {
 		return err
 	}
 	c.Endpoint = strings.TrimSpace(c.Endpoint)

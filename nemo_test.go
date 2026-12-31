@@ -1736,6 +1736,179 @@ func TestValidateExtra(t *testing.T) {
 	}
 }
 
+func TestValidateHeaders(t *testing.T) {
+	cases := []struct {
+		name    string
+		headers map[string]string
+		want    string // "" = valid
+	}{
+		{"nil", nil, ""},
+		{"empty", map[string]string{}, ""},
+		{"custom", map[string]string{"HTTP-Referer": "https://x.test", "X-OpenRouter-Title": "app", "Referer": "https://y.test"}, ""},
+		{"authorization", map[string]string{"Authorization": "Bearer other"}, "Authorization"},
+		{"lowercase reserved sorted", map[string]string{"content-type": "text/plain", "authorization": "x"}, "authorization, content-type"},
+	}
+	if err := ValidateHeaders(nil); err != nil {
+		t.Errorf("nil agent: got error %v, want nil", err)
+	}
+	for _, tc := range cases {
+		err := ValidateHeaders(&Agent{Headers: tc.headers})
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: got error %v, want nil", tc.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: accepted, want error naming %q", tc.name, tc.want)
+			continue
+		}
+		if !errors.Is(err, ErrReservedHeader) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error %q does not wrap ErrReservedHeader / name %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestApplyLLMHeaders(t *testing.T) {
+	newReq := func(rawURL string) *http.Request {
+		req, err := http.NewRequest(http.MethodPost, rawURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	// Non-OpenRouter, headers nil: RFC Referer always set; no OpenRouter headers.
+	req := newReq("https://api.openai.com/v1/chat/completions")
+	applyLLMHeaders(req, "sk-1", nil)
+	if req.Header.Get("Authorization") != "Bearer sk-1" || req.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("auth/ct mismatch: %v", req.Header)
+	}
+	if req.Header.Get("Referer") != defaultReferer {
+		t.Errorf("Referer = %q, want %q", req.Header.Get("Referer"), defaultReferer)
+	}
+	if req.Header.Get("HTTP-Referer") != "" || req.Header.Get("X-OpenRouter-Title") != "" || req.Header.Get("X-OpenRouter-App-Visibility") != "" {
+		t.Errorf("non-OpenRouter got unexpected OpenRouter headers: %v", req.Header)
+	}
+
+	// Spoofed OpenRouter hostnames must NOT receive OpenRouter defaults.
+	for _, u := range []string{
+		"https://notopenrouter.ai/api/v1/chat/completions",
+		"https://openrouter.ai.evil.test/api/v1/chat/completions",
+	} {
+		r := newReq(u)
+		applyLLMHeaders(r, "k", nil)
+		if r.Header.Get("X-OpenRouter-Title") != "" || r.Header.Get("HTTP-Referer") != "" {
+			t.Errorf("%s unexpectedly got OpenRouter headers: %v", u, r.Header)
+		}
+	}
+
+	// OpenRouter (apex + subdomain), headers nil: public attribution defaults added.
+	for _, u := range []string{
+		"https://openrouter.ai/api/v1/chat/completions",
+		"https://OPENROUTER.AI:443/api/v1/chat/completions",
+		"https://api.openrouter.ai/v1/chat/completions",
+	} {
+		r := newReq(u)
+		applyLLMHeaders(r, "sk-or", nil)
+		if r.Header.Get("Referer") != defaultReferer {
+			t.Errorf("%s Referer = %q, want %q", u, r.Header.Get("Referer"), defaultReferer)
+		}
+		if r.Header.Get("HTTP-Referer") != defaultReferer {
+			t.Errorf("%s HTTP-Referer = %q, want %q", u, r.Header.Get("HTTP-Referer"), defaultReferer)
+		}
+		if r.Header.Get("X-OpenRouter-Title") != defaultOpenRouterName {
+			t.Errorf("%s X-OpenRouter-Title = %q, want %q", u, r.Header.Get("X-OpenRouter-Title"), defaultOpenRouterName)
+		}
+		if r.Header.Get("X-OpenRouter-App-Visibility") != "" {
+			t.Errorf("%s visibility must not be hidden, got %q", u, r.Header.Get("X-OpenRouter-App-Visibility"))
+		}
+	}
+
+	// OpenRouter with explicit empty headers map: defaults suppressed, RFC Referer kept.
+	reqEmpty := newReq("https://openrouter.ai/api/v1/chat/completions")
+	applyLLMHeaders(reqEmpty, "sk-or", map[string]string{})
+	if reqEmpty.Header.Get("Referer") != defaultReferer {
+		t.Errorf("empty headers Referer = %q, want %q", reqEmpty.Header.Get("Referer"), defaultReferer)
+	}
+	if reqEmpty.Header.Get("HTTP-Referer") != "" || reqEmpty.Header.Get("X-OpenRouter-Title") != "" {
+		t.Errorf("explicit empty headers must suppress OpenRouter defaults: %v", reqEmpty.Header)
+	}
+
+	// Custom headers: passed through, Referer overridable, reserved headers ignored.
+	reqCustom := newReq("https://openrouter.ai/api/v1/chat/completions")
+	applyLLMHeaders(reqCustom, "sk-real", map[string]string{
+		"Authorization":      "Bearer hijacked",
+		"content-type":       "text/plain",
+		"Referer":            "https://custom.example",
+		"X-OpenRouter-Title": "custom-app",
+		"X-Trace-Id":         "abc",
+	})
+	if reqCustom.Header.Get("Authorization") != "Bearer sk-real" {
+		t.Errorf("Authorization clobbered: %q", reqCustom.Header.Get("Authorization"))
+	}
+	if reqCustom.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("Content-Type clobbered: %q", reqCustom.Header.Get("Content-Type"))
+	}
+	if reqCustom.Header.Get("Referer") != "https://custom.example" {
+		t.Errorf("Referer = %q, want custom override", reqCustom.Header.Get("Referer"))
+	}
+	if reqCustom.Header.Get("X-OpenRouter-Title") != "custom-app" || reqCustom.Header.Get("X-Trace-Id") != "abc" {
+		t.Errorf("custom headers missing: %v", reqCustom.Header)
+	}
+	if reqCustom.Header.Get("HTTP-Referer") != "" {
+		t.Errorf("HTTP-Referer default must not be added when headers is non-nil: %v", reqCustom.Header)
+	}
+}
+
+func TestAgentHeadersSentOnRunAndCompact(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		seen []http.Header
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Clone())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	ag := &Agent{
+		Endpoint: srv.URL,
+		APIKey:   "sk-test",
+		Model:    "m",
+		Headers:  map[string]string{"X-Custom": "val1"},
+	}
+	s := NewSession()
+	if err := ag.Run(context.Background(), s, "hi", nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Seed a second turn so Compact performs a summarization call.
+	s.Messages = append(s.Messages,
+		map[string]any{"role": "user", "content": strings.Repeat("a", 5000)},
+		map[string]any{"role": "assistant", "content": strings.Repeat("b", 5000)},
+		map[string]any{"role": "user", "content": "latest"},
+		map[string]any{"role": "assistant", "content": "reply"},
+	)
+	ag.Compaction = CompactionConfig{KeepRecentTokens: 10}
+	if _, err := ag.Compact(context.Background(), s, "", nil); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	mu.Lock()
+	got := append([]http.Header(nil), seen...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("requests = %d, want 2 (Run + Compact)", len(got))
+	}
+	for i, h := range got {
+		if h.Get("Referer") != defaultReferer || h.Get("X-Custom") != "val1" || h.Get("Authorization") != "Bearer sk-test" {
+			t.Errorf("request %d headers = %v", i, h)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Optional network spike: image parts in tool messages (#15).
 // ---------------------------------------------------------------------------
@@ -2635,7 +2808,7 @@ func TestLLMCallStreamAPIErrorRetryPolicy(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, err := llmCallStream(context.Background(), srv.URL, "k", map[string]any{"model": "m", "messages": []any{}}, nil, nil, nil)
+		_, err := llmCallStream(context.Background(), srv.URL, "k", nil, map[string]any{"model": "m", "messages": []any{}}, nil, nil, nil)
 		if err == nil {
 			t.Fatalf("status %d: expected error", code)
 		}
@@ -2662,7 +2835,7 @@ func TestLLMCallStreamAPIErrorRetryPolicy(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, err := llmCallStream(context.Background(), srv.URL, "k", map[string]any{"model": "m", "messages": []any{}}, nil, nil, nil)
+		_, err := llmCallStream(context.Background(), srv.URL, "k", nil, map[string]any{"model": "m", "messages": []any{}}, nil, nil, nil)
 		if err == nil {
 			t.Fatalf("status %d: expected error", code)
 		}
@@ -3410,16 +3583,17 @@ func TestAgentRunProactiveReactiveSilentOverflowAndSlashCompact(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 type liveTestConfig struct {
-	Endpoint      string           `json:"endpoint"`
-	BaseURL       string           `json:"base_url"`
-	APIKey        string           `json:"api_key"`
-	Model         string           `json:"model"`
-	Temperature   *float64         `json:"temperature"`
-	MaxTokens     int              `json:"max_tokens"`
-	ContextWindow int              `json:"context_window"`
-	Compaction    CompactionConfig `json:"compaction"`
-	SystemPrompt  string           `json:"system_prompt"`
-	Extra         map[string]any   `json:"extra"`
+	Endpoint      string            `json:"endpoint"`
+	BaseURL       string            `json:"base_url"`
+	APIKey        string            `json:"api_key"`
+	Model         string            `json:"model"`
+	Temperature   *float64          `json:"temperature"`
+	MaxTokens     int               `json:"max_tokens"`
+	ContextWindow int               `json:"context_window"`
+	Compaction    CompactionConfig  `json:"compaction"`
+	SystemPrompt  string            `json:"system_prompt"`
+	Extra         map[string]any    `json:"extra"`
+	Headers       map[string]string `json:"headers"`
 }
 
 func loadLiveTestConfig(t *testing.T) liveTestConfig {
@@ -3453,6 +3627,9 @@ func loadLiveTestConfig(t *testing.T) liveTestConfig {
 	if err := ValidateExtra(&Agent{Extra: cfg.Extra}); err != nil {
 		t.Fatalf("invalid NEMO_LIVE_CONFIG extra: %v", err)
 	}
+	if err := ValidateHeaders(&Agent{Headers: cfg.Headers}); err != nil {
+		t.Fatalf("invalid NEMO_LIVE_CONFIG headers: %v", err)
+	}
 	if cfg.Endpoint == "" {
 		cfg.Endpoint = cfg.BaseURL
 	}
@@ -3483,6 +3660,7 @@ func TestLiveCompaction(t *testing.T) {
 			Model:             cfg.Model,
 			Tools:             tools,
 			Extra:             cfg.Extra,
+			Headers:           cfg.Headers,
 			Temperature:       cfg.Temperature,
 			MaxTokens:         cfg.MaxTokens,
 			MaxToolIterations: 10,

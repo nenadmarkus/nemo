@@ -8,8 +8,8 @@ go run cmd/nemo/main.go --config "$(cat ~/.nemo/config.json)" --task "read table
 
 `--config` takes a path to a JSON file or the JSON text itself. The typed
 fields are `base_url`, `model`, `api_key`, `temperature`, `max_tokens`,
-`context_window`, `compaction` and `system_prompt`; everything else the
-endpoint accepts goes into `extra`, whose keys are merged verbatim into the
+`context_window`, `compaction`, `system_prompt` and `headers`; everything else
+the endpoint accepts goes into `extra`, whose keys are merged verbatim into the
 top level of the request body:
 
 ```json
@@ -52,6 +52,15 @@ key means nothing to a different endpoint, which rejects or ignores it on
 its own terms. The keys nemo sets itself (`model`, `messages`, `tools`,
 `tool_choice`, `temperature`, `max_tokens`, `stream`, `stream_options`)
 are refused in `extra` at startup; use the typed field where one exists.
+
+`headers` is an optional map of custom HTTP headers (`Authorization` and
+`Content-Type` are refused at startup). Every request sets `Referer:
+https://github.com/nenadmarkus/nemo` (overridable via `headers`). When
+`headers` is omitted and the endpoint targets `openrouter.ai` (or a
+subdomain), nemo also sends `HTTP-Referer: https://github.com/nenadmarkus/nemo`
+and `X-OpenRouter-Title: nemo` for OpenRouter app attribution; setting
+`headers` in config (even to `{}`) disables these automatic attribution
+headers.
 
 Reasoning effort is a share of the output-token limit, and reasoning
 tokens are billed against `max_tokens` on most providers. With `max_tokens`

@@ -23,9 +23,11 @@ const byRun = new Map();
 let served = 0;
 let lastEcho = null;
 let lastAuth = "";
+let lastHeaders = {};
 let lastReqURL = "";
 let flakyAttempts = 0;
 let compactReqBodies = [];
+let compactReqHeaders = [];
 
 function sse(res, chunks) {
 	res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -42,6 +44,7 @@ const server = createServer((req, res) => {
 		served++;
 		lastReqURL = req.url;
 		lastAuth = req.headers["authorization"] || "";
+		lastHeaders = req.headers;
 		const parsed = JSON.parse(body);
 		const msgs = parsed.messages;
 
@@ -229,6 +232,7 @@ const server = createServer((req, res) => {
 		if (req.url.startsWith("/compact-ep")) {
 			if (!parsed.tools) {
 				compactReqBodies.push(parsed);
+				compactReqHeaders.push(req.headers);
 				sse(res, [
 					{ choices: [{ delta: { content: "## Goal\nCompacted in wasm" } }] },
 					{ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 8, completion_tokens: 4 } },
@@ -608,11 +612,13 @@ resetTools();
 		temperature: 0,
 		max_tokens: 256,
 		extra: { reasoning: { effort: "xhigh" }, provider: { order: ["Google"] } },
+		headers: { "X-Custom-Header": "nemo-test" },
 	};
 	const { id, doneEvent: de } = await turn(cfg, "hi");
 	const echo = lastEcho || {};
 	check("extra: turn ok", de.error === "" && content(id) === "ok");
 	check("api_key: Authorization Bearer header sent", lastAuth === "Bearer secret-key-123", lastAuth);
+	check("headers: custom header sent", lastHeaders["x-custom-header"] === "nemo-test", JSON.stringify(lastHeaders));
 	check("temperature: 0 preserved (not omitted)", echo.temperature === 0, JSON.stringify(echo.temperature));
 	check("max_tokens: forwarded", echo.max_tokens === 256, JSON.stringify(echo.max_tokens));
 	check("extra: reasoning merged verbatim", JSON.stringify(echo.reasoning) === JSON.stringify({ effort: "xhigh" }));
@@ -627,6 +633,14 @@ resetTools();
 	const dBad = await doneEvent(-1, beforeRes + 1);
 	check("extra: reserved key rejected", bad === -1 && /max_tokens/.test(dBad.error) && /stream/.test(dBad.error));
 	check("extra: reserved key made no request", served === servedBefore);
+
+	// Reserved header rejected up front.
+	const beforeHdr = runEvents(-1).filter(e => e.kind === "done").length;
+	const badHdr = api.startRun(JSON.stringify({ endpoint: base + "/greedy", model: "m", api_key: "k",
+		headers: { Authorization: "Bearer nope" } }), "hi");
+	const dBadHdr = await doneEvent(-1, beforeHdr + 1);
+	check("headers: reserved header rejected", badHdr === -1 && /Authorization/.test(dBadHdr.error), JSON.stringify(dBadHdr));
+	check("headers: reserved header made no request", served === servedBefore);
 
 	// no extra: only nemo's owned keys are sent.
 	lastEcho = null;
@@ -768,14 +782,19 @@ resetTools();
 	const cd2 = await doneEvent(cid, 3);
 	check("raw compact() twice: skipped", cd2.error === "" && cd2.skipped === true);
 
-	// Raw api.compact() non-skipped with instructions!
+	// Raw api.compact() non-skipped with instructions and custom headers!
 	compactReqBodies = [];
-	const { id: cid2 } = await turn(ccfg, "raw compact turn");
-	api.compact(cid2, JSON.stringify(ccfg), "preserve auth tokens");
+	compactReqHeaders = [];
+	const ccfgHdr = { ...ccfg, headers: { "X-Compact-Hdr": "wasm-compact" } };
+	const { id: cid2 } = await turn(ccfgHdr, "raw compact turn");
+	api.compact(cid2, JSON.stringify(ccfgHdr), "preserve auth tokens");
 	const cd3 = await doneEvent(cid2, 2);
 	const sumPrompt = compactReqBodies.length ? JSON.stringify(compactReqBodies[0].messages) : "";
 	check("raw compact() non-skipped: done ok & skipped=false", cd3.error === "" && cd3.skipped === false);
 	check("raw compact() non-skipped: instructions forwarded", /preserve auth tokens/.test(sumPrompt), sumPrompt);
+	check("raw compact() non-skipped: custom headers sent",
+		compactReqHeaders.length > 0 && compactReqHeaders[0]["x-compact-hdr"] === "wasm-compact",
+		JSON.stringify(compactReqHeaders));
 
 	// Raw api.compact() error handling (upstream 500)
 	const { id: cid3 } = await turn(ccfg, "turn before fail compact");

@@ -125,7 +125,8 @@ func TestRunConfigFieldsDecode(t *testing.T) {
 			"keep_recent_tokens": 4096
 		},
 		"tools": ["clock"],
-		"extra": {"top_p": 0.9}
+		"extra": {"top_p": 0.9},
+		"headers": {"X-Custom": "abc"}
 	}`
 	var cfg runConfig
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -149,14 +150,29 @@ func TestRunConfigFieldsDecode(t *testing.T) {
 	if cfg.APIKey != "sk-test" || cfg.Model != "gpt-test" || cfg.SystemPrompt != "be terse" {
 		t.Fatalf("string fields mismatch: %+v", cfg)
 	}
+	if cfg.Headers["X-Custom"] != "abc" {
+		t.Fatalf("Headers = %#v, want X-Custom=abc", cfg.Headers)
+	}
 
-	// Verify temperature omitted remains nil.
+	// Verify temperature and headers omitted remain nil.
 	var cfg2 runConfig
 	if err := json.Unmarshal([]byte(`{"endpoint":"https://x.test/v1"}`), &cfg2); err != nil {
 		t.Fatalf("unmarshal cfg2: %v", err)
 	}
 	if cfg2.Temperature != nil {
 		t.Fatalf("omitted Temperature = %v, want nil", *cfg2.Temperature)
+	}
+	if cfg2.Headers != nil {
+		t.Fatalf("omitted Headers = %#v, want nil", cfg2.Headers)
+	}
+
+	// Reserved headers rejected by normalize.
+	var cfgBad runConfig
+	if err := json.Unmarshal([]byte(`{"endpoint":"https://x.test/v1","headers":{"Authorization":"Bearer bad"}}`), &cfgBad); err != nil {
+		t.Fatalf("unmarshal cfgBad: %v", err)
+	}
+	if err := cfgBad.normalize(); err == nil || !strings.Contains(err.Error(), "Authorization") {
+		t.Fatalf("reserved header normalize = %v, want error naming Authorization", err)
 	}
 }
 
